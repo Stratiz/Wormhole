@@ -1,0 +1,59 @@
+# Builds release binaries when a version tag (v1.2.3) is pushed. The archive
+# names follow the os/arch keywords that aftman and rokit look for, so game
+# repos can pin wormhole with `wormhole = "stratiz/wormhole@x.y.z"`.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, label: windows-x86_64, exe: .exe }
+          - { os: macos-latest, target: aarch64-apple-darwin, label: macos-aarch64, exe: "" }
+          - { os: macos-latest, target: x86_64-apple-darwin, label: macos-x86_64, exe: "" }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, label: linux-x86_64, exe: "" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          name="wormhole-${GITHUB_REF_NAME#v}-${{ matrix.label }}"
+          mkdir dist
+          cp "target/${{ matrix.target }}/release/wormhole${{ matrix.exe }}" dist/
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            (cd dist && 7z a "../$name.zip" "wormhole${{ matrix.exe }}")
+          else
+            (cd dist && zip "../$name.zip" "wormhole${{ matrix.exe }}")
+          fi
+          ./dist/wormhole${{ matrix.exe }} plugin build -o Wormhole.rbxm || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          path: |
+            wormhole-*.zip
+            Wormhole.rbxm
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes wormhole-*.zip Wormhole.rbxm

@@ -76,7 +76,15 @@ local function makeServices(self)
 	}
 end
 
-function FakeStudio.new(options: { pluginDir: string, port: number, placeName: string?, placeId: number? })
+function FakeStudio.new(options: {
+	pluginDir: string?,
+	pluginModel: string?,
+	port: number,
+	placeName: string?,
+	placeId: number?,
+	version: string?,
+	protocol: number?,
+})
 	local self = setmetatable({}, FakeStudio)
 	self.game = roblox.Instance.new("DataModel")
 	self.game.Name = options.placeName or "TestPlace"
@@ -85,11 +93,21 @@ function FakeStudio.new(options: { pluginDir: string, port: number, placeName: s
 	self.output = {}
 	self.unloading = {}
 
+	-- Plugin sources come from the built plugin model when given (what
+	-- `wormhole plugin install` ships), otherwise from plugin/src.
 	local sources = {}
-	for _, file in fs.readDir(options.pluginDir) do
-		local name = string.match(file, "^(.+)%.luau$")
-		if name then
-			sources[name] = fs.readFile(options.pluginDir .. "/" .. file)
+	if options.pluginModel then
+		local roots = roblox.deserializeModel(fs.readFile(options.pluginModel))
+		sources["init.server"] = roots[1].Source
+		for _, module in roots[1]:GetChildren() do
+			sources[module.Name] = module.Source
+		end
+	else
+		for _, file in fs.readDir(options.pluginDir) do
+			local name = string.match(file, "^(.+)%.luau$")
+			if name then
+				sources[name] = fs.readFile(options.pluginDir .. "/" .. file)
+			end
 		end
 	end
 	sources["Config"] = string.format(

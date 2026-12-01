@@ -1,2 +1,164 @@
 # Wormhole
-MCP studio tool
+
+Wormhole moves code and assets between a Rojo-style project on disk and the place open in Roblox Studio, one command at a time. It replaces Rojo's live sync with explicit commands that an agent (or you) runs when needed:
+
+```sh
+wormhole pull                          # files -> Studio
+wormhole push ServerScriptService/Main # Studio -> files
+wormhole push --all                    # everything the project maps, Studio -> files
+```
+
+It reads the same `default.project.json` files as Rojo, so existing projects work unchanged.
+
+## Why
+
+Rojo keeps a server running and syncs continuously. In practice that means server crashes, a port per project and per branch, and reconnecting by hand every time a branch or worktree changes. Agents working in parallel worktrees make all of that worse.
+
+Wormhole has no server to keep alive:
+
+- **Nothing runs in the background.** Each command starts, does one job and exits. A crashed or stale server can't happen.
+- **One fixed port.** The plugin always polls `127.0.0.1:34880`. Each command answers from the directory it was run in, so switching branches or worktrees needs no reconnecting: run the command from the new directory.
+- **No UI.** The plugin has no toolbar or widgets. Everything is a CLI command with readable output, a `--json` mode and a non-zero exit code on failure, which is what agents need.
+- **Explicit direction.** `pull` makes Studio match the files and `push` makes the files match Studio. Nothing syncs behind your back.
+
+## How it works
+
+```
+ wormhole pull / push / status                     Roblox Studio
+ ─────────────────────────────                     ─────────────────────────────
+ 1. reads default.project.json
+    and the files it maps
+ 2. listens on 127.0.0.1:34880   <── poll ──────   Wormhole plugin polls every second
+ 3. answers with the command     ── command ──>    4. applies it (pull) or serializes
+                                                      instances (push)
+ 6. writes files / prints the    <── result ────   5. reports back
+    summary, then exits
+```
+
+When no command is running nothing listens on the port, so the plugin's polls fail instantly and silently. When several commands run at once (several agents), they queue for the port and run one after another.
+
+Scripts travel as plain source. Everything else (Parts, Models, GUIs, ...) travels as `.rbxm` made by Studio's own [`SerializationService`](https://create.roblox.com/docs/reference/engine/classes/SerializationService), so any instance Studio can save, Wormhole can save.
+
+## Install
+
+You need [Lune](https://lune-org.github.io/docs) (already in most Roblox toolchains via aftman/rokit) and [Rust](https://rustup.rs).
+
+```sh
+git clone https://github.com/stratiz/wormhole
+cd wormhole
+lune run install
+```
+
+That builds and installs the `wormhole` CLI (`cargo install --path .`) and puts the plugin in Studio's plugins folder (`%LOCALAPPDATA%\Roblox\Plugins` on Windows, `~/Documents/Roblox/Plugins` on macOS). Restart Studio afterwards. The first time the plugin polls, Studio may ask whether Wormhole can connect to localhost: allow it.
+
+Without Lune: `cargo install --path .` then `wormhole plugin install`.
+
+Once release binaries are published (push a `v*` tag; see `.github/workflows/release.yml`), game repos can pin the CLI with aftman or rokit instead:
+
+```toml
+[tools]
+wormhole = "stratiz/wormhole@0.1.0"
+```
+
+then run `wormhole plugin install` once. Run `lune run install` (or `wormhole plugin install`) again after updating; the plugin version must match the CLI.
+
+## Commands
+
+All commands find the nearest `default.project.json` above the current directory, or take `--project <file or dir>`.
+
+### `wormhole pull [TARGET...]`
+
+Makes Studio match the files. With no targets, pulls the whole project. Targets can be repo paths (`src/shared/Util.luau`) or instance paths (`ReplicatedStorage/Shared/Util`).
+
+- Instances are matched by name, updated in place and recreated only if their class changed.
+- Inside folders the project maps with `$path`, Studio children that have no file are removed (Rojo's default). Containers declared only with `$className` (like `Workspace`) keep their other children. Terrain and Camera are never removed.
+- `.rbxm` models are only reloaded when their file changed since Wormhole last loaded or saved them. The first pull after Studio restarts reloads them all once.
+- The whole pull is one undo step in Studio.
+- `--dry-run` reports what would change without touching Studio.
+
+### `wormhole push [TARGET...] [--all]`
+
+Writes Studio's version of the targets to disk. Targets can be instance paths or repo paths. `--all` pushes everything the project maps to files.
+
+- Edits go back to the file that already defines the instance, keeping its extension and line endings.
+- New instances get new files named the Rojo way. A module that gains children becomes a folder with `init.luau`. Instances that are not scripts, Folders or childless StringValues are saved as `.rbxm`.
+- Within a pushed folder the files mirror Studio: files for instances deleted in Studio are removed. Files Wormhole doesn't recognize (`README.md`, ignored files) are never touched.
+- Pushing an instance that was deleted in Studio deletes its files.
+- Script `Disabled`, a `RunContext` the file suffix can't express, attributes and tags are written to `.meta.json`, keeping any other keys already there.
+- Pushing something the project doesn't map is an error that says which project entry is missing.
+- `--dry-run` lists the file changes without writing.
+
+### Other commands
+
+| Command | What it does |
+|---|---|
+| `wormhole status` | Checks that Studio and the plugin answer; prints the place and versions. |
+| `wormhole map [PATH...]` | Shows which files back which instances. No Studio needed. |
+| `wormhole sourcemap [-o sourcemap.json]` | Writes a Rojo-compatible sourcemap for luau-lsp. |
+| `wormhole plugin install [--dir DIR]` | Installs the matching plugin into Studio's plugins folder. |
+| `wormhole plugin build -o FILE` | Writes the plugin model to a file. |
+
+### Several Studio windows
+
+If more than one Studio window is open, a command refuses to guess and lists them. Pick one with `--place <placeId | place name | session id>` (or `WORMHOLE_PLACE`), or list the project's places in `servePlaceIds` in the project file. Once a command reaches a Studio window, later commands from the same project go to that window directly.
+
+### Options for commands that talk to Studio
+
+| Option | Default | |
+|---|---|---|
+| `--wait <seconds>` | 15 | How long to wait for Studio to check in |
+| `--timeout <seconds>` | 120 | How long Studio may take to run the command |
+| `--place <id or name>` | | Which Studio window to use |
+| `--json` | | Machine-readable output |
+| `--port` / `WORMHOLE_PORT` | 34880 | Must match the plugin |
+| `--bind` / `WORMHOLE_BIND` | 127.0.0.1 | Use `0.0.0.0` if Studio reaches the CLI over a virtual network (e.g. WSL2 without mirrored networking) |
+
+## Project file support
+
+| On disk | In Studio | pull | push |
+|---|---|---|---|
+| directory | Folder | yes | yes |
+| `X.server.luau` / `.client.luau` / `.luau` (`.lua` too) | Script / LocalScript / ModuleScript | yes | yes |
+| `.plugin.luau`, `.legacy.luau`, `.local.luau`, `emitLegacyScripts` | RunContext variants | yes | yes |
+| `init.*` in a directory | script with children | yes | yes |
+| `X.meta.json`, `init.meta.json` | className, properties, attributes, `ignoreUnknownInstances` | yes | Disabled, RunContext, Tags, attributes |
+| `X.rbxm`, `X.rbxmx` | any instance | yes | yes |
+| `X.txt` | StringValue | yes | yes |
+| `X.model.json` | instances described in JSON | yes | read only |
+| `X.json`, `X.toml` | ModuleScript returning the data | yes | read only |
+| nested `default.project.json` (packages) | per its tree | yes | read only |
+| `$properties`, `$attributes`, `$ignoreUnknownInstances`, optional `$path`, `globIgnorePaths`, `servePlaceIds` | | yes | |
+| `X.csv` | LocalizationTable | not yet | not yet |
+
+Property values use Rojo's JSON format, implicit (`"Size": [1, 2, 3]`) or explicit (`"Size": {"Vector3": [1, 2, 3]}`). Implicit values are resolved against the property's real type in Studio.
+
+Push only saves what the file format can express. A Folder's or script's other properties aren't saved, and a property change on an instance stored as `.model.json` has to be made in that file. Anything stored as `.rbxm` is saved completely.
+
+## Using it with agents
+
+Add [`AGENT_GUIDE.md`](AGENT_GUIDE.md) to your game repo's `CLAUDE.md` / `AGENTS.md`. The short version:
+
+1. Edit files in the repo, then `wormhole pull` to see them in Studio. After switching branches or worktrees, `wormhole pull` again. No ports, no reconnecting.
+2. Edited something in Studio (for example through the Studio MCP server)? `wormhole push <instance path>` writes it back, then review it with `git diff`.
+
+The Studio MCP server and Wormhole work well together: MCP runs code and edits instances inside Studio, and Wormhole moves the results to and from the repo. Wormhole itself doesn't need MCP.
+
+## Troubleshooting
+
+- **"no Roblox Studio session answered"**: Studio isn't open, the place is play-testing (only Edit mode answers), the plugin isn't installed (`wormhole plugin install`, then restart Studio), or Studio's HTTP permission prompt for Wormhole was denied. Re-allow it under *Plugins → Manage Plugins → Wormhole*. The Output window shows a `[Wormhole]` warning when requests fail for any reason other than "nothing is listening".
+- **"port 34880 is used by another program"**: something else holds the port. Free it, or change `DEFAULT_PORT` in `src/protocol.rs` and rebuild (the plugin is built with the same port).
+- **"the Studio plugin speaks protocol ..."**: the plugin and CLI versions don't match. The CLI installs the matching plugin; restart Studio.
+- **WSL**: the CLI finds the Windows plugins folder automatically. If Studio can't reach the CLI, enable WSL mirrored networking or run with `--bind 0.0.0.0`.
+
+## Development
+
+```sh
+cargo test                                         # unit tests
+cargo build && lune run tests/e2e/run.luau -- target/debug/wormhole
+```
+
+The end-to-end test runs the real plugin code (taken from the built plugin model) inside a fake Studio made with Lune's Roblox library, against the real CLI, and checks pulls, pushes, round trips, errors, queueing and multiple Studio sessions. See [CLAUDE.md](CLAUDE.md) for the code layout.
+
+## License
+
+MIT

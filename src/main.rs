@@ -6,6 +6,8 @@ mod project;
 mod protocol;
 mod resolve;
 mod snapshot;
+#[cfg(test)]
+mod test_util;
 mod writer;
 
 use std::path::{Path, PathBuf};

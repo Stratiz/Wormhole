@@ -893,3 +893,167 @@ pub fn push_target(path: &[String], root: Option<&Snap>) -> crate::protocol::Pus
     });
     target
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{TempProject, segments};
+
+    fn module(name: &str, source: &str) -> WireNode {
+        WireNode {
+            name: name.into(),
+            class_name: "ModuleScript".into(),
+            source: Some(source.into()),
+            ..WireNode::default()
+        }
+    }
+
+    fn folder(name: &str, children: Vec<WireNode>) -> WireNode {
+        WireNode {
+            name: name.into(),
+            class_name: "Folder".into(),
+            children,
+            ..WireNode::default()
+        }
+    }
+
+    const PLACE: &str = r#"{"name": "T", "tree": {"$className": "DataModel",
+        "ReplicatedStorage": {"Shared": {"$path": "src"}},
+        "ServerScriptService": {"Main": {"$path": "Main.server.luau"}}}}"#;
+
+    fn place() -> TempProject {
+        let project = TempProject::new(PLACE);
+        project.write("Main.server.luau", "print(0)");
+        std::fs::create_dir_all(project.dir.join("src")).unwrap();
+        project
+    }
+
+    #[test]
+    fn dry_run_reports_without_writing() {
+        let project = place();
+        project.write("src/Old.luau", "return 0");
+        let (p, root, _) = project.load();
+        let mut writer = Writer::new(&p, &root, true);
+        writer.push(
+            &root,
+            &segments("ReplicatedStorage/Shared"),
+            &folder("Shared", vec![module("New", "return 1")]),
+        );
+        assert_eq!(writer.report.added, ["src/New.luau"]);
+        assert_eq!(writer.report.deleted, ["src/Old.luau"]);
+        assert!(project.exists("src/Old.luau"));
+        assert!(!project.exists("src/New.luau"));
+    }
+
+    #[test]
+    fn unrepresentable_names_are_errors_and_keep_files() {
+        let project = place();
+        project.write("src/Dup.luau", "return 0");
+        let (p, root, _) = project.load();
+        let mut writer = Writer::new(&p, &root, false);
+        let node = folder(
+            "Shared",
+            vec![
+                module("Dup", "a"),
+                module("dup", "b"),
+                module("init", "c"),
+                module("Bad/Name", "d"),
+            ],
+        );
+        writer.push(&root, &segments("ReplicatedStorage/Shared"), &node);
+        assert_eq!(writer.report.errors.len(), 4, "{:?}", writer.report.errors);
+        assert_eq!(
+            project.read("src/Dup.luau").as_deref(),
+            Some("return 0"),
+            "duplicates never delete"
+        );
+        assert!(!project.exists("src/init.luau"));
+    }
+
+    #[test]
+    fn mounts_keep_their_shape() {
+        let project = place();
+        let (p, root, _) = project.load();
+        let mut writer = Writer::new(&p, &root, false);
+        let mut main = WireNode {
+            name: "Main".into(),
+            class_name: "Script".into(),
+            source: Some("print(1)".into()),
+            ..WireNode::default()
+        };
+        writer.push(&root, &segments("ServerScriptService/Main"), &main);
+        assert!(
+            writer.report.errors.is_empty(),
+            "{:?}",
+            writer.report.errors
+        );
+        assert_eq!(
+            project.read("Main.server.luau").as_deref(),
+            Some("print(1)")
+        );
+
+        main.children.push(module("Child", ""));
+        let (p, root, _) = project.load();
+        let mut writer = Writer::new(&p, &root, false);
+        writer.push(&root, &segments("ServerScriptService/Main"), &main);
+        assert_eq!(writer.report.errors.len(), 1);
+        assert!(
+            writer.report.errors[0].contains("update the project file"),
+            "{:?}",
+            writer.report.errors
+        );
+    }
+
+    #[test]
+    fn run_context_without_legacy_scripts() {
+        let project = TempProject::new(
+            r#"{"name": "T", "emitLegacyScripts": false, "tree": {"$className": "DataModel",
+                "ServerScriptService": {"S": {"$path": "src"}}}}"#,
+        );
+        std::fs::create_dir_all(project.dir.join("src")).unwrap();
+        let (p, root, _) = project.load();
+        let mut writer = Writer::new(&p, &root, false);
+        let mut client = WireNode {
+            name: "C".into(),
+            class_name: "Script".into(),
+            source: Some(String::new()),
+            ..WireNode::default()
+        };
+        client
+            .properties
+            .insert("RunContext".into(), "Client".into());
+        let local = WireNode {
+            name: "L".into(),
+            class_name: "LocalScript".into(),
+            source: Some(String::new()),
+            ..WireNode::default()
+        };
+        writer.push(
+            &root,
+            &segments("ServerScriptService/S"),
+            &folder("S", vec![client, local]),
+        );
+        assert!(
+            writer.report.errors.is_empty(),
+            "{:?}",
+            writer.report.errors
+        );
+        assert!(project.exists("src/C.client.luau"));
+        assert!(!project.exists("src/C.meta.json"));
+        assert!(project.exists("src/L.local.luau"));
+    }
+
+    #[test]
+    fn prefers_the_projects_extension() {
+        let project = place();
+        project.write("src/A.lua", "").write("src/B.lua", "");
+        let (p, root, _) = project.load();
+        let mut writer = Writer::new(&p, &root, false);
+        writer.push(
+            &root,
+            &segments("ReplicatedStorage/Shared/C"),
+            &module("C", "return 3"),
+        );
+        assert_eq!(project.read("src/C.lua").as_deref(), Some("return 3"));
+    }
+}

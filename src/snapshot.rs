@@ -849,3 +849,120 @@ fn model_json(value: &Value, name: &str, file: &Path) -> Result<Snap> {
     }
     Ok(snap)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{TempProject, segments};
+
+    const PLACE: &str = r#"{
+        "name": "Test",
+        "globIgnorePaths": ["**/*.spec.luau"],
+        "tree": {
+            "$className": "DataModel",
+            "ReplicatedStorage": {
+                "Shared": { "$path": "src/shared" },
+                "Packages": { "$path": "Packages" }
+            },
+            "ServerScriptService": {
+                "Main": { "$path": "src/Main.server.luau" }
+            }
+        }
+    }"#;
+
+    #[test]
+    fn builds_rojo_style_tree() {
+        let project = TempProject::new(PLACE);
+        project
+            .write("src/shared/A.luau", "return 1")
+            .write("src/shared/A.spec.luau", "ignored")
+            .write(
+                "src/shared/Gui/init.meta.json",
+                r#"{"className": "ScreenGui", "properties": {"ResetOnSpawn": false}}"#,
+            )
+            .write("src/shared/Gui/Button.client.luau", "")
+            .write("src/Main.server.luau", "print(1)")
+            .write(
+                "Packages/Promise/default.project.json",
+                r#"{"name": "Promise", "tree": {"$path": "lib"}}"#,
+            )
+            .write("Packages/Promise/lib/init.luau", "return {}");
+        let (_, root, warnings) = project.load();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let shared = root.find(&segments("ReplicatedStorage/Shared")).unwrap();
+        assert_eq!(shared.class_name, "Folder");
+        assert!(shared.mount);
+        assert!(shared.child("A.spec").is_none(), "globIgnorePaths applies");
+        assert_eq!(shared.child("A").unwrap().class_name, "ModuleScript");
+
+        let gui = shared.child("Gui").unwrap();
+        assert_eq!(gui.class_name, "ScreenGui");
+        assert_eq!(gui.properties["ResetOnSpawn"], serde_json::json!(false));
+        assert_eq!(gui.child("Button").unwrap().class_name, "LocalScript");
+
+        let main = root.find(&segments("ServerScriptService/Main")).unwrap();
+        assert_eq!(main.class_name, "Script");
+        assert_eq!(main.source.as_deref(), Some("print(1)"));
+
+        let promise = root
+            .find(&segments("ReplicatedStorage/Packages/Promise"))
+            .unwrap();
+        assert_eq!(promise.class_name, "ModuleScript");
+        assert!(matches!(
+            promise.backing,
+            Backing::ReadOnly {
+                kind: ReadOnlyKind::NestedProject,
+                ..
+            }
+        ));
+
+        let (path, _) = root
+            .find_by_file(&project.path("src/shared/Gui/Button.client.luau"))
+            .unwrap();
+        assert_eq!(path, segments("ReplicatedStorage/Shared/Gui/Button"));
+    }
+
+    #[test]
+    fn run_context_scripts() {
+        let project = TempProject::new(
+            r#"{"name": "T", "emitLegacyScripts": false, "tree": {"$className": "DataModel",
+                "ServerScriptService": {"S": {"$path": "src"}}}}"#,
+        );
+        project
+            .write("src/A.server.luau", "")
+            .write("src/B.client.luau", "")
+            .write("src/C.legacy.luau", "")
+            .write("src/D.plugin.luau", "");
+        let (_, root, _) = project.load();
+        let s = root.find(&segments("ServerScriptService/S")).unwrap();
+        let context = |name: &str| {
+            let child = s.child(name).unwrap();
+            (
+                child.class_name.clone(),
+                child.properties["RunContext"].as_str().unwrap().to_string(),
+            )
+        };
+        assert_eq!(context("A"), ("Script".into(), "Server".into()));
+        assert_eq!(context("B"), ("Script".into(), "Client".into()));
+        assert_eq!(context("C"), ("Script".into(), "Legacy".into()));
+        assert_eq!(context("D"), ("Script".into(), "Plugin".into()));
+    }
+
+    #[test]
+    fn missing_paths_are_errors_unless_optional() {
+        let project = TempProject::new(
+            r#"{"name": "T", "tree": {"$className": "DataModel",
+                "ReplicatedStorage": {"Gone": {"$path": {"optional": "nope"}}}}}"#,
+        );
+        let (_, root, _) = project.load();
+        assert!(root.find(&segments("ReplicatedStorage/Gone")).is_none());
+
+        let broken = TempProject::new(
+            r#"{"name": "T", "tree": {"$className": "DataModel",
+                "ReplicatedStorage": {"Gone": {"$path": "nope"}}}}"#,
+        );
+        let project = Project::load(&broken.dir.join("default.project.json")).unwrap();
+        assert!(Builder::default().build(&project).is_err());
+    }
+}

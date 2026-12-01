@@ -23,7 +23,6 @@ if not (string.match(BIN, "^/") or string.match(BIN, "^%a:[/\\]")) then
 	BIN = ROOT .. "/" .. BIN
 end
 local PORT = tonumber(process.args[2]) or 34991
-local PLUGIN_DIR = ROOT .. "/plugin/src"
 local WORK = ROOT .. "/target/e2e-" .. tostring(os.time()) .. "-" .. tostring(math.random(1000, 9999))
 
 local Instance = roblox.Instance
@@ -128,7 +127,24 @@ end
 -- Studio ---------------------------------------------------------------------
 
 local VERSION = cliVersion()
-local studio = FakeStudio.new({ pluginDir = PLUGIN_DIR, port = PORT, placeName = "Fixture Place", placeId = 1234, version = VERSION })
+local PLUGIN_MODEL = WORK .. "/Wormhole.rbxm"
+fs.writeDir(WORK)
+do
+	local built = process.spawn(BIN, { "plugin", "build", "-o", PLUGIN_MODEL })
+	if not built.ok then
+		error("wormhole plugin build failed: " .. built.stderr)
+	end
+end
+local function newStudio(placeName: string, placeId: number)
+	return FakeStudio.new({
+		pluginModel = PLUGIN_MODEL,
+		port = PORT,
+		placeName = placeName,
+		placeId = placeId,
+		version = VERSION,
+	})
+end
+local studio = newStudio("Fixture Place", 1234)
 do
 	local stale = Instance.new("ModuleScript")
 	stale.Name = "Stale"
@@ -336,6 +352,25 @@ local testsOk, testsError = pcall(function()
 		check(read(project .. "/src/shared/NewModule.meta.json") == nil, "its meta file is removed")
 	end
 
+	section("two commands at once")
+	do
+		local results = {}
+		for index = 1, 2 do
+			task.spawn(function()
+				results[index] = process.spawn(BIN, { "status" }, {
+					cwd = project,
+					env = { WORMHOLE_PORT = tostring(PORT), WORMHOLE_DISCOVERY_MS = "300" },
+				})
+			end)
+		end
+		local waited = 0
+		while (results[1] == nil or results[2] == nil) and waited < 40 do
+			waited += task.wait(0.25)
+		end
+		check(results[1] and results[1].ok, "first concurrent command succeeds")
+		check(results[2] and results[2].ok, "second concurrent command waits its turn and succeeds")
+	end
+
 	section("two Studio sessions")
 	do
 		local other = WORK .. "/other"
@@ -346,7 +381,7 @@ local testsOk, testsError = pcall(function()
 		fs.writeDir(other .. "/assets")
 		fs.writeFile(other .. "/assets/Map.rbxm", fs.readFile(project .. "/assets/Map.rbxm"))
 
-		local second = FakeStudio.new({ pluginDir = PLUGIN_DIR, port = PORT, placeName = "Second Place", placeId = 999, version = VERSION })
+		local second = newStudio("Second Place", 999)
 		second.start()
 		task.wait(1.5)
 
