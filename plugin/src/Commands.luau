@@ -2,6 +2,7 @@
 	Runs one command received from the CLI and returns the result table.
 ]]
 
+local Exec = require(script.Parent.Exec)
 local Pull = require(script.Parent.Pull)
 local Push = require(script.Parent.Push)
 
@@ -22,6 +23,8 @@ local function summarize(kind: string, result: any): string
 		return `{prefix}: {result.created} created, {result.updated} updated, {result.removed} removed`
 	elseif kind == "push" then
 		return `push: exported {#result.targets} instance(s)`
+	elseif kind == "exec" then
+		return `exec: ran in {result.durationMs} ms`
 	end
 	return kind
 end
@@ -35,6 +38,8 @@ function Commands.run(command: any): any
 			return Pull.run(command)
 		elseif kind == "push" then
 			return Push.run(command)
+		elseif kind == "exec" then
+			return Exec.run(command)
 		end
 		return { ok = false, error = `this plugin does not know the command "{kind}"; update it with \`wormhole plugin install\`` }
 	end, debug.traceback)

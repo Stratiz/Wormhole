@@ -29,4 +29,5 @@ return {
 	ScriptEditorService = optionalService("ScriptEditorService"),
 	ChangeHistoryService = optionalService("ChangeHistoryService"),
 	EncodingService = optionalService("EncodingService"),
+	LogService = optionalService("LogService"),
 }

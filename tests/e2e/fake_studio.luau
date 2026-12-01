@@ -73,6 +73,21 @@ local function makeServices(self)
 		ScriptEditorService = nil,
 		ChangeHistoryService = history,
 		EncodingService = nil,
+		LogService = {
+			MessageOut = {
+				Connect = function(_, handler)
+					table.insert(self.logHandlers, handler)
+					return {
+						Disconnect = function()
+							local index = table.find(self.logHandlers, handler)
+							if index then
+								table.remove(self.logHandlers, index)
+							end
+						end,
+					}
+				end,
+			},
+		},
 	}
 end
 
@@ -90,6 +105,7 @@ function FakeStudio.new(options: {
 	self.game.Name = options.placeName or "TestPlace"
 	self.placeId = options.placeId or 0
 	self.history = {}
+	self.logHandlers = {}
 	self.output = {}
 	self.unloading = {}
 
@@ -140,12 +156,21 @@ function FakeStudio.new(options: {
 			for index = 1, select("#", ...) do
 				table.insert(parts, tostring(select(index, ...)))
 			end
-			table.insert(self.output, kind .. table.concat(parts, " "))
+			local message = table.concat(parts, " ")
+			table.insert(self.output, kind .. message)
+			-- Like Studio's LogService.MessageOut.
+			local messageType = if kind == "WARN "
+				then roblox.Enum.MessageType.MessageWarning
+				else roblox.Enum.MessageType.MessageOutput
+			for _, handler in table.clone(self.logHandlers) do
+				handler(message, messageType)
+			end
 		end
 	end
 
 	local requireModule
-	local function environment(scriptRef)
+	local environment
+	function environment(scriptRef)
 		local env = {
 			script = scriptRef,
 			require = requireModule,
@@ -154,6 +179,17 @@ function FakeStudio.new(options: {
 			task = task,
 			print = capture(""),
 			warn = capture("WARN "),
+			workspace = self.game:GetService("Workspace"),
+			-- Studio gives plugins loadstring; Lune's equivalent is luau.load.
+			loadstring = function(code, chunkName)
+				local name = if chunkName then string.gsub(chunkName, "^=", "") else "loadstring"
+				local ok, result = pcall(luau.load, code, { debugName = name, environment = environment(nil) })
+				if ok then
+					return result
+				end
+				-- Studio's loadstring returns just the message, without a stack trace.
+				return nil, (string.match(tostring(result), "^[^\n]*"))
+			end,
 		}
 		for key, value in roblox do
 			env[key] = value
@@ -188,7 +224,8 @@ function FakeStudio.new(options: {
 			return cache[name]
 		end
 		local source = sources[name] or error("no plugin module named " .. tostring(name))
-		local chunk = luau.load(source, { debugName = name, environment = environment(ref) })
+		-- Named like Studio names plugin modules, so tracebacks look alike.
+		local chunk = luau.load(source, { debugName = "Wormhole." .. name, environment = environment(ref) })
 		local result = chunk()
 		cache[name] = result
 		return result

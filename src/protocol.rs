@@ -241,6 +241,31 @@ pub struct PingResult {
     pub studio_version: Option<String>,
 }
 
+/// Result of `exec`, as reported by the plugin.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExecResult {
+    pub ok: bool,
+    pub error: Option<String>,
+    /// Everything Studio's output received while the code ran.
+    #[serde(deserialize_with = "lenient_vec")]
+    pub output: Vec<OutputLine>,
+    /// The values the code returned, formatted for display.
+    #[serde(deserialize_with = "lenient_vec")]
+    pub returns: Vec<String>,
+    /// True when output was cut off at the plugin's limit.
+    pub truncated: bool,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OutputLine {
+    /// "output", "info", "warning" or "error".
+    pub kind: String,
+    pub text: String,
+}
+
 /// 32-bit FNV-1a plus length, used to fingerprint model blobs (not security
 /// sensitive). The plugin computes the same value in Luau.
 pub fn fingerprint(bytes: &[u8]) -> String {

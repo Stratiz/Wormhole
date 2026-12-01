@@ -4,7 +4,7 @@ Wormhole is a Rust CLI plus a Luau Studio plugin that sync a Rojo-style project 
 
 ## Layout
 
-- `src/main.rs`: CLI (clap) and the pull / push / status / map / sourcemap / plugin commands.
+- `src/main.rs`: CLI (clap) and the pull / push / exec / status / map / sourcemap / plugin commands.
 - `src/project.rs`: parses `*.project.json`.
 - `src/snapshot.rs`: builds the instance tree from the project and files (Rojo rules). Each instance records its `Backing` (which files define it) so push can write back to the same place.
 - `src/writer.rs`: push. Reconciles Studio's tree with the snapshot and writes, moves or deletes files. Mirrors directories; never deletes project mounts, nested projects or unknown files.
@@ -12,7 +12,7 @@ Wormhole is a Rust CLI plus a Luau Studio plugin that sync a Rojo-style project 
 - `src/protocol.rs`: wire types shared with the plugin. `PROTOCOL_VERSION` must be bumped when the plugin and CLI stop being compatible; `DEFAULT_PORT` is compiled into the plugin.
 - `src/models.rs`: rbxm/rbxmx conversion and content comparison.
 - `build.rs`: packs `plugin/src` into `Wormhole.rbxm` (embedded in the binary). `init.server.luau` becomes the plugin Script; other files become ModuleScripts; a `Config` module carries version, protocol and port.
-- `plugin/src`: the Studio plugin. `Pull.luau` applies trees, `Push.luau` exports them, `Values.luau` converts Rojo JSON values, `Services.luau` is the only place engine services are fetched (tests swap it).
+- `plugin/src`: the Studio plugin. `Pull.luau` applies trees, `Push.luau` exports them, `Exec.luau` runs code for `wormhole exec` (output comes from LogService), `Values.luau` converts Rojo JSON values, `Services.luau` is the only place engine services are fetched (tests swap it).
 - `install.luau`: the Lune installer (`lune run install`). Must keep working on Lune 0.8 (`process.spawn`) and newer (`process.exec`).
 
 ## Tests
@@ -22,7 +22,7 @@ cargo test
 cargo build && lune run tests/e2e/run.luau -- target/debug/wormhole
 ```
 
-The e2e test loads the plugin from `wormhole plugin build` output into `tests/e2e/fake_studio.luau` (Lune's Roblox library plus shims for HttpService, SerializationService, ChangeHistoryService) and drives it with the real CLI. Add a scenario there for any change in pull/push behavior. Lune limitations to remember: instances are not stable table keys (the harness swaps `ModelCache`), `Enabled`, `PlaceId` and some newer properties are missing, and `roblox.implementProperty` crashes on 0.8.9.
+The e2e test loads the plugin from `wormhole plugin build` output into `tests/e2e/fake_studio.luau` (Lune's Roblox library plus shims for HttpService, SerializationService, ChangeHistoryService, LogService and `loadstring`) and drives it with the real CLI. Add a scenario there for any change in pull/push behavior. Lune limitations to remember: instances are not stable table keys (the harness swaps `ModelCache`), `Enabled`, `PlaceId` and some newer properties are missing, and `roblox.implementProperty` crashes on 0.8.9.
 
 ## Conventions
 

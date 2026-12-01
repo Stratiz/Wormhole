@@ -56,12 +56,12 @@ local function read(path: string): string?
 	return nil
 end
 
-local function cli(projectDir: string, args: { string }, env: { [string]: string }?)
+local function cli(projectDir: string, args: { string }, env: { [string]: string }?, stdin: string?)
 	local fullEnv = { WORMHOLE_PORT = tostring(PORT), WORMHOLE_DISCOVERY_MS = "300" }
 	for key, value in env or {} do
 		fullEnv[key] = value
 	end
-	local result = process.spawn(BIN, args, { cwd = projectDir, env = fullEnv })
+	local result = process.spawn(BIN, args, { cwd = projectDir, env = fullEnv, stdin = stdin })
 	print(string.format("$ wormhole %s  -> exit %d", table.concat(args, " "), result.code))
 	if result.stdout ~= "" then
 		print((string.gsub(result.stdout, "\n$", "")))
@@ -350,6 +350,56 @@ local testsOk, testsError = pcall(function()
 		check(result.code == 0, "push of a deleted instance exits 0")
 		check(read(project .. "/src/shared/NewModule.luau") == nil, "its file is removed")
 		check(read(project .. "/src/shared/NewModule.meta.json") == nil, "its meta file is removed")
+	end
+
+	section("exec")
+	do
+		local result = cli(project, { "exec", "print('hello', 1) warn('careful') return 1 + 1, workspace, nil" })
+		check(result.code == 0, "exec exits 0")
+		check(string.find(result.stdout, "hello 1\n", 1, true) ~= nil, "prints are captured")
+		check(string.find(result.stdout, "warning: careful", 1, true) ~= nil, "warnings are captured")
+		check(string.find(result.stdout, "-> 2\n-> Workspace\n-> nil", 1, true) ~= nil, "return values are shown")
+
+		local changed = cli(project, { "exec", "local f = Instance.new('Folder') f.Name = 'FromExec' f.Parent = workspace" })
+		check(changed.code == 0, "exec that edits the place exits 0")
+		check(studio:find("Workspace/FromExec") ~= nil, "exec changes the place")
+		check(table.find(studio.history, "begin:Wormhole exec") ~= nil, "exec is one undo step")
+
+		local runtime = cli(project, { "exec", "print('before') local t = nil\nreturn t.field" })
+		check(runtime.code == 1, "a runtime error exits 1")
+		check(string.find(runtime.stdout, "before", 1, true) ~= nil, "output before the error is kept")
+		check(string.find(runtime.stderr, "attempt to index nil", 1, true) ~= nil, "the error message is shown")
+		-- Studio reports `exec:2:`, Lune `[string "exec"]:2:`.
+		check(string.find(runtime.stderr, 'exec"?%]?:2:') ~= nil, "the error points at the line")
+		check(string.find(runtime.stderr, "Wormhole", 1, true) == nil, "Wormhole's own frames are hidden")
+
+		local syntax = cli(project, { "exec", "return (" })
+		check(syntax.code == 1, "a syntax error exits 1")
+		check(string.find(syntax.stderr, "could not compile", 1, true) ~= nil, "syntax errors are reported as such")
+
+		local yielding = cli(project, { "exec", "task.wait(0.2) return 'done'" })
+		check(yielding.code == 0 and string.find(yielding.stdout, "-> done", 1, true) ~= nil, "yielding code finishes")
+
+		local slow = cli(project, { "exec", "print('starting') task.wait(30)", "--timeout", "3" })
+		check(slow.code == 1, "code that runs too long exits 1")
+		check(string.find(slow.stderr, "still running after 1s", 1, true) ~= nil, "the timeout is explained")
+		check(string.find(slow.stdout, "starting", 1, true) ~= nil, "output before the timeout is kept")
+
+		write(project .. "/scripts/count.luau", "return #game:GetService('ReplicatedStorage').Shared:GetChildren() > 0\n")
+		local fromFile = cli(project, { "exec", "scripts/count.luau" })
+		check(fromFile.code == 0 and string.find(fromFile.stdout, "-> true", 1, true) ~= nil, "code can come from a file")
+
+		local fromStdin = cli(project, { "exec", "-" }, nil, "print('from stdin')")
+		check(fromStdin.code == 0 and string.find(fromStdin.stdout, "from stdin", 1, true) ~= nil, "code can come from stdin")
+
+		local threaded = cli(project, { "exec", "task.spawn(function() print('from a thread') end)" })
+		check(string.find(threaded.stdout, "from a thread", 1, true) ~= nil, "output from spawned threads is captured")
+
+		local asJson = cli(project, { "exec", "print('x') return {a = 1}", "--json" })
+		local body = json(asJson)
+		check(body.result and body.result.ok == true, "json result reports ok")
+		check(body.result and body.result.output and body.result.output[1].text == "x", "json result has the output")
+		check(body.result and body.result.returns and body.result.returns[1] == '{"a":1}', "tables are returned as JSON")
 	end
 
 	section("two commands at once")

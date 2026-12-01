@@ -21,7 +21,8 @@ use serde_json::{Map, Value, json};
 use crate::bridge::{BridgeOptions, Outcome};
 use crate::project::Project;
 use crate::protocol::{
-    DEFAULT_PORT, PingResult, PullResult, PullTarget, PushResult, PushTarget, display_path,
+    DEFAULT_PORT, ExecResult, PingResult, PullResult, PullTarget, PushResult, PushTarget,
+    display_path,
 };
 use crate::snapshot::{Backing, Builder, Snap};
 use crate::writer::Writer;
@@ -68,6 +69,19 @@ enum Command {
         /// Report what would change without writing files.
         #[arg(long)]
         dry_run: bool,
+        #[command(flatten)]
+        studio: StudioArgs,
+    },
+    /// Run Luau in Studio and print what it printed and returned.
+    ///
+    /// CODE is Luau source, a path to a .luau/.lua file, or "-" to read it
+    /// from stdin. The code runs in the edit DataModel with the plugin's
+    /// permissions; its changes to the place are one undo step. Exits with
+    /// status 1 when the code fails to compile, errors or times out.
+    Exec {
+        code: String,
+        #[command(flatten)]
+        project: ProjectArgs,
         #[command(flatten)]
         studio: StudioArgs,
     },
@@ -180,6 +194,11 @@ fn run(cli: Cli) -> Result<bool> {
             dry_run,
             studio,
         } => push(&targets, all, &project, dry_run, &studio),
+        Command::Exec {
+            code,
+            project,
+            studio,
+        } => exec(&code, &project, &studio),
         Command::Status { project, studio } => status(&project, &studio),
         Command::Map {
             targets,
@@ -551,6 +570,69 @@ fn collect_path_mounts(snap: &Snap, path: &mut Vec<String>, out: &mut Vec<Vec<St
         collect_path_mounts(child, path, out);
         path.pop();
     }
+}
+
+fn exec(code: &str, project_args: &ProjectArgs, studio: &StudioArgs) -> Result<bool> {
+    let (source, chunk_name) = if code == "-" {
+        let mut source = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut source)
+            .context("reading code from stdin")?;
+        (source, "exec".to_string())
+    } else if Path::new(code).is_file() {
+        let source = std::fs::read_to_string(code).with_context(|| format!("reading {code}"))?;
+        (source, snapshot::file_name(Path::new(code)))
+    } else {
+        (code.to_string(), "exec".to_string())
+    };
+    let source = source.replace("\r\n", "\n");
+
+    // The plugin stops the code a little before the CLI would give up waiting.
+    let limit = studio.timeout.saturating_sub(2).max(1);
+    let mut payload = Map::new();
+    payload.insert("code".into(), Value::String(source));
+    payload.insert("chunkName".into(), Value::String(format!("={chunk_name}")));
+    payload.insert("timeout".into(), json!(limit));
+
+    let project = Project::locate(project_args.project.as_deref())
+        .ok()
+        .and_then(|file| Project::load(&file).ok());
+    let Outcome { session, result } = bridge::run(
+        &bridge_options(studio, project.as_ref()),
+        "exec",
+        payload,
+        &mut |_, _| json!({ "ok": true }),
+    )?;
+    let result: ExecResult =
+        serde_json::from_value(result).context("the plugin sent an unexpected exec result")?;
+
+    if studio.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "session": session, "result": result }))?
+        );
+        return Ok(result.ok);
+    }
+
+    for line in &result.output {
+        match line.kind.as_str() {
+            "warning" => println!("warning: {}", line.text),
+            "error" => println!("error: {}", line.text),
+            _ => println!("{}", line.text),
+        }
+    }
+    for value in &result.returns {
+        println!("-> {value}");
+    }
+    if result.truncated {
+        eprintln!("note: output was cut off; print less or write results to a file");
+    }
+    if !result.ok {
+        eprintln!(
+            "error: {}",
+            result.error.as_deref().unwrap_or("the code failed")
+        );
+    }
+    Ok(result.ok)
 }
 
 fn status(project_args: &ProjectArgs, studio: &StudioArgs) -> Result<bool> {

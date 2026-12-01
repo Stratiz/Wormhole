@@ -88,6 +88,21 @@ Writes Studio's version of the targets to disk. Targets can be instance paths or
 - Pushing something the project doesn't map is an error that says which project entry is missing.
 - `--dry-run` lists the file changes without writing.
 
+### `wormhole exec <CODE | FILE | ->`
+
+Runs Luau in the open place and prints what it printed and returned. CODE can be source text, a path to a `.luau`/`.lua` file, or `-` to read stdin.
+
+```sh
+wormhole exec "return #workspace:GetDescendants()"
+wormhole exec scripts/check-assets.luau
+```
+
+- Everything printed while the code runs is captured, including prints from modules it requires and threads it starts. Warnings are prefixed `warning:` and errors `error:`.
+- Returned values are printed as `-> value` (instances by full name, tables as JSON).
+- Exits with status 1 when the code doesn't compile, throws (the message and stack trace go to stderr) or is still running at `--timeout`, in which case it is stopped.
+- Changes the code makes to the place are one undo step.
+- The code runs in Edit mode with the plugin's permissions, so it can do anything a plugin can. That's no more access than any program on your machine already has, since such a program could also write to Studio's plugins folder.
+
 ### Other commands
 
 | Command | What it does |
@@ -141,7 +156,9 @@ Add [`AGENT_GUIDE.md`](AGENT_GUIDE.md) to your game repo's `CLAUDE.md` / `AGENTS
 1. Edit files in the repo, then `wormhole pull` to see them in Studio. After switching branches or worktrees, `wormhole pull` again. No ports, no reconnecting.
 2. Edited something in Studio (for example through the Studio MCP server)? `wormhole push <instance path>` writes it back, then review it with `git diff`.
 
-The Studio MCP server and Wormhole work well together: MCP runs code and edits instances inside Studio, and Wormhole moves the results to and from the repo. Wormhole itself doesn't need MCP.
+3. Need to check something in Studio or run tests there? `wormhole exec` runs Luau and returns its output and a pass/fail exit code.
+
+Wormhole doesn't need the Studio MCP server, but they work together: anything changed in Studio through MCP can be saved to the repo with `wormhole push`.
 
 ## Troubleshooting
 
