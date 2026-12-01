@@ -1,0 +1,378 @@
+--[[
+	End-to-end test: the real plugin code (in a fake Studio) against the real CLI.
+
+	Usage: lune run tests/e2e/run.luau -- <path to wormhole binary> [port]
+]]
+
+local fs = require("@lune/fs")
+local process = require("@lune/process")
+local roblox = require("@lune/roblox")
+local serde = require("@lune/serde")
+local task = require("@lune/task")
+
+local FakeStudio = require("./fake_studio")
+
+local function cliVersion(): string
+	local manifest = fs.readFile("Cargo.toml")
+	return string.match(manifest, '\nversion%s*=%s*"([^"]+)"') or "test"
+end
+
+local ROOT = string.gsub(process.cwd, "[/\\]$", "")
+local BIN = process.args[1] or error("pass the path to the wormhole binary")
+if not (string.match(BIN, "^/") or string.match(BIN, "^%a:[/\\]")) then
+	BIN = ROOT .. "/" .. BIN
+end
+local PORT = tonumber(process.args[2]) or 34991
+local PLUGIN_DIR = ROOT .. "/plugin/src"
+local WORK = ROOT .. "/target/e2e-" .. tostring(os.time()) .. "-" .. tostring(math.random(1000, 9999))
+
+local Instance = roblox.Instance
+local failures = 0
+local checks = 0
+
+local function check(condition: any, message: string)
+	checks += 1
+	if not condition then
+		failures += 1
+		print("  FAIL: " .. message)
+	end
+end
+
+local function section(name: string)
+	print("\n== " .. name)
+end
+
+local function write(path: string, contents: string)
+	local dir = string.match(path, "^(.*)/[^/]+$")
+	if dir then
+		fs.writeDir(dir)
+	end
+	fs.writeFile(path, contents)
+end
+
+local function read(path: string): string?
+	if fs.isFile(path) then
+		return fs.readFile(path)
+	end
+	return nil
+end
+
+local function cli(projectDir: string, args: { string }, env: { [string]: string }?)
+	local fullEnv = { WORMHOLE_PORT = tostring(PORT), WORMHOLE_DISCOVERY_MS = "300" }
+	for key, value in env or {} do
+		fullEnv[key] = value
+	end
+	local result = process.spawn(BIN, args, { cwd = projectDir, env = fullEnv })
+	print(string.format("$ wormhole %s  -> exit %d", table.concat(args, " "), result.code))
+	if result.stdout ~= "" then
+		print((string.gsub(result.stdout, "\n$", "")))
+	end
+	if result.stderr ~= "" then
+		print((string.gsub(result.stderr, "\n$", "")))
+	end
+	return result
+end
+
+local function json(result): any
+	local ok, value = pcall(serde.decode, "json", result.stdout)
+	return if ok then value else {}
+end
+
+-- Fixture ------------------------------------------------------------------
+
+local project = WORK .. "/game"
+write(project .. "/default.project.json", serde.encode("json", {
+	name = "Fixture",
+	tree = {
+		["$className"] = "DataModel",
+		ReplicatedStorage = {
+			Shared = { ["$path"] = "src/shared" },
+		},
+		ServerScriptService = {
+			Server = { ["$path"] = "src/server" },
+		},
+		Workspace = {
+			["$properties"] = { Gravity = 100 },
+			Map = { ["$path"] = "assets/Map.rbxm" },
+		},
+	},
+}, true))
+write(project .. "/src/shared/Util.luau", "local Util = {}\n\nreturn Util\n")
+write(project .. "/src/shared/Config.json", '{"speed": 16, "name": "x"}')
+write(project .. "/src/shared/Greeting.txt", "hello")
+write(project .. "/src/shared/Lib/init.luau", "return require(script.Helper)\n")
+write(project .. "/src/shared/Lib/Helper.luau", "return 42\n")
+write(project .. "/src/shared/Thing.model.json", serde.encode("json", {
+	className = "Configuration",
+	attributes = { Speed = 5 },
+	children = { { name = "Count", className = "IntValue", properties = { Value = 7 } } },
+}))
+write(project .. "/src/shared/notes.md", "not an instance")
+write(project .. "/src/server/Main.server.luau", "print('main')\r\n")
+write(project .. "/src/server/Main.meta.json", serde.encode("json", {
+	properties = { Disabled = true },
+	attributes = { Level = 3, Spawn = { Vector3 = { 1, 2, 3 } } },
+}))
+write(project .. "/src/server/Client.client.luau", "print('client')\n")
+
+do
+	local map = Instance.new("Model")
+	map.Name = "WhateverName"
+	local part = Instance.new("Part")
+	part.Name = "Floor"
+	part.Size = roblox.Vector3.new(10, 1, 10)
+	part.Parent = map
+	write(project .. "/assets/Map.rbxm", roblox.serializeModel({ map }))
+end
+
+-- Studio ---------------------------------------------------------------------
+
+local VERSION = cliVersion()
+local studio = FakeStudio.new({ pluginDir = PLUGIN_DIR, port = PORT, placeName = "Fixture Place", placeId = 1234, version = VERSION })
+do
+	local stale = Instance.new("ModuleScript")
+	stale.Name = "Stale"
+	local shared = Instance.new("Folder")
+	shared.Name = "Shared"
+	shared.Parent = studio.game:GetService("ReplicatedStorage")
+	stale.Parent = shared
+	local baseplate = Instance.new("Part")
+	baseplate.Name = "Baseplate"
+	baseplate.Parent = studio.game:GetService("Workspace")
+end
+studio.start()
+
+-- Tests ----------------------------------------------------------------------
+
+local testsOk, testsError = pcall(function()
+
+	section("status")
+	do
+		local result = cli(project, { "status", "--json" })
+		check(result.code == 0, "status exits 0")
+		local body = json(result)
+		check(body.session and body.session.placeName == "Fixture Place", "status reports the place name")
+		check(body.session and body.session.placeId == 1234, "status reports the placeId")
+	end
+
+	section("pull (first)")
+	do
+		local result = cli(project, { "pull" })
+		check(result.code == 0, "pull exits 0")
+		local util = studio:find("ReplicatedStorage/Shared/Util")
+		check(util and util.ClassName == "ModuleScript", "Util is a ModuleScript")
+		check(util and util.Source == "local Util = {}\n\nreturn Util\n", "Util source matches")
+		local config = studio:find("ReplicatedStorage/Shared/Config")
+		check(config and config.ClassName == "ModuleScript" and string.find(config.Source, "speed = 16", 1, true), "Config.json became a module")
+		local greeting = studio:find("ReplicatedStorage/Shared/Greeting")
+		check(greeting and greeting.ClassName == "StringValue" and greeting.Value == "hello", "Greeting.txt became a StringValue")
+		local lib = studio:find("ReplicatedStorage/Shared/Lib")
+		check(lib and lib.ClassName == "ModuleScript", "Lib/init.luau made Lib a ModuleScript")
+		check(studio:find("ReplicatedStorage/Shared/Lib/Helper") ~= nil, "Lib has its Helper child")
+		local thing = studio:find("ReplicatedStorage/Shared/Thing")
+		check(thing and thing.ClassName == "Configuration" and thing:GetAttribute("Speed") == 5, "model.json instance with attributes")
+		local count = studio:find("ReplicatedStorage/Shared/Thing/Count")
+		check(count and count.Value == 7, "model.json child with property")
+		check(studio:find("ReplicatedStorage/Shared/Stale") == nil, "stale Studio module removed")
+		check(studio:find("ReplicatedStorage/Shared/notes") == nil, "unknown file types ignored")
+		local main = studio:find("ServerScriptService/Server/Main")
+		check(main and main.ClassName == "Script", "Main is a Script")
+		check(main and main.Source == "print('main')\n", "CRLF normalized to LF")
+		check(main and main.Disabled == true, "meta Disabled applied")
+		check(main and main:GetAttribute("Level") == 3, "meta attribute applied")
+		check(main and main:GetAttribute("Spawn") == roblox.Vector3.new(1, 2, 3), "explicit Vector3 attribute applied")
+		local client = studio:find("ServerScriptService/Server/Client")
+		check(client and client.ClassName == "LocalScript", "Client is a LocalScript")
+		local map = studio:find("Workspace/Map")
+		check(map and map.ClassName == "Model" and map:FindFirstChild("Floor"), "Map.rbxm loaded and renamed")
+		check(studio:find("Workspace/Baseplate") ~= nil, "unmapped Workspace children are kept")
+		check(studio.game:GetService("Workspace").Gravity == 100, "$properties applied to Workspace")
+		check(table.find(studio.history, "finish:Commit") ~= nil, "pull was one committed undo step")
+	end
+
+	section("pull (again, nothing changed)")
+	do
+		local result = cli(project, { "pull", "--json" })
+		local body = json(result)
+		check(result.code == 0, "second pull exits 0")
+		check(body.result and body.result.created == 0 and body.result.updated == 0 and body.result.removed == 0, "second pull changes nothing")
+	end
+
+	section("pull a single file")
+	do
+		write(project .. "/src/shared/Util.luau", "local Util = {}\nUtil.version = 2\nreturn Util\n")
+		local result = cli(project, { "pull", "src/shared/Util.luau", "--json" })
+		local body = json(result)
+		check(result.code == 0, "targeted pull exits 0")
+		check(body.result and body.result.updated == 1, "targeted pull updates one instance")
+		check(studio:find("ReplicatedStorage/Shared/Util").Source == "local Util = {}\nUtil.version = 2\nreturn Util\n", "Util updated")
+	end
+
+	section("dry-run pull")
+	do
+		write(project .. "/src/shared/Fresh.luau", "return 'fresh'\n")
+		local result = cli(project, { "pull", "--dry-run", "--json" })
+		local body = json(result)
+		check(body.result and body.result.created == 1, "dry run reports one creation")
+		check(studio:find("ReplicatedStorage/Shared/Fresh") == nil, "dry run does not change Studio")
+		fs.removeFile(project .. "/src/shared/Fresh.luau")
+	end
+
+	section("edit in Studio, then push")
+	do
+		local shared = studio:find("ReplicatedStorage/Shared")
+		local util = shared:FindFirstChild("Util")
+		util.Source = "local Util = {}\nUtil.edited = true\nreturn Util\n"
+		local inner = Instance.new("ModuleScript")
+		inner.Name = "Inner"
+		inner.Source = "return 'inner'\n"
+		inner.Parent = util
+
+		local newModule = Instance.new("ModuleScript")
+		newModule.Name = "NewModule"
+		newModule.Source = "return {}\n"
+		newModule:AddTag("Fresh")
+		newModule.Parent = shared
+
+		local sub = Instance.new("Folder")
+		sub.Name = "Sub"
+		sub:SetAttribute("Color", roblox.Color3.new(1, 0, 0))
+		sub.Parent = shared
+		local run = Instance.new("Script")
+		run.Name = "Run"
+		run.Source = "print('run')\n"
+		run.RunContext = roblox.Enum.RunContext.Client
+		run.Parent = sub
+
+		shared:FindFirstChild("Greeting"):Destroy()
+
+		local part = Instance.new("Part")
+		part.Name = "Crate"
+		part.Parent = shared
+
+		local main = studio:find("ServerScriptService/Server/Main")
+		main.Source = "print('main v2')\n"
+		main:SetAttribute("Level", 4)
+
+		local result = cli(project, { "push", "ReplicatedStorage/Shared", "src/server/Main.server.luau" })
+		check(result.code == 0, "push exits 0")
+
+		local src = project .. "/src/shared"
+		check(read(src .. "/Util.luau") == nil, "Util.luau replaced by a folder")
+		check(read(src .. "/Util/init.luau") == "local Util = {}\nUtil.edited = true\nreturn Util\n", "Util/init.luau has the edited source")
+		check(read(src .. "/Util/Inner.luau") == "return 'inner'\n", "Inner module written")
+		check(read(src .. "/NewModule.luau") == "return {}\n", "new module written")
+		local newMeta = read(src .. "/NewModule.meta.json")
+		check(newMeta and string.find(newMeta, "Fresh", 1, true), "tags saved to meta.json")
+		check(read(src .. "/Sub/Run.server.luau") == "print('run')\n", "script in new folder written")
+		local runMeta = read(src .. "/Sub/Run.meta.json")
+		check(runMeta and string.find(runMeta, '"RunContext": "Client"', 1, true), "RunContext kept in meta.json")
+		local subMeta = read(src .. "/Sub/init.meta.json")
+		check(subMeta and string.find(subMeta, '"Color3"', 1, true), "folder attribute saved")
+		check(read(src .. "/Greeting.txt") == nil, "deleted StringValue removed from disk")
+		check(fs.isFile(src .. "/Crate.rbxm"), "non-script instance saved as rbxm")
+		check(read(src .. "/Config.json") == '{"speed": 16, "name": "x"}', "read-only json untouched")
+		check(fs.isFile(src .. "/Thing.model.json"), "model.json untouched")
+		check(read(src .. "/notes.md") == "not an instance", "unknown files untouched")
+		check(read(src .. "/Lib/Helper.luau") == "return 42\n", "unchanged files untouched")
+		check(read(project .. "/src/server/Main.server.luau") == "print('main v2')\r\n", "CRLF line endings preserved")
+		local mainMeta = serde.decode("json", read(project .. "/src/server/Main.meta.json") or "{}")
+		check(mainMeta.properties and mainMeta.properties.Disabled == true, "Disabled preserved")
+		check(mainMeta.attributes and mainMeta.attributes.Level == 4, "attribute change saved")
+		check(mainMeta.attributes and mainMeta.attributes.Spawn and mainMeta.attributes.Spawn.Vector3, "typed attribute round-trips")
+
+		local crateFile = read(src .. "/Crate.rbxm")
+		local crate = if crateFile then roblox.deserializeModel(crateFile) else {}
+		check(#crate == 1 and crate[1].ClassName == "Part" and crate[1].Name == "Crate", "rbxm content is the part")
+	end
+
+	section("push again is a no-op")
+	do
+		local result = cli(project, { "push", "--all", "--json" })
+		local body = json(result)
+		local report = body.report or {}
+		check(result.code == 0, "push --all exits 0")
+		check(#(report.added or { 1 }) == 0 and #(report.modified or { 1 }) == 0 and #(report.deleted or { 1 }) == 0, "push --all after push changes nothing")
+	end
+
+	section("pull after push is a no-op")
+	do
+		local result = cli(project, { "pull", "--json" })
+		local body = json(result)
+		local r = body.result or {}
+		check(r.created == 0 and r.updated == 0 and r.removed == 0, "round trip is stable")
+	end
+
+	section("push a brand-new nested instance")
+	do
+		local brand = Instance.new("Folder")
+		brand.Name = "Brand"
+		local deep = Instance.new("ModuleScript")
+		deep.Name = "Deep"
+		deep.Source = "return 'deep'\n"
+		deep.Parent = brand
+		brand.Parent = studio:find("ReplicatedStorage/Shared")
+		local result = cli(project, { "push", "ReplicatedStorage/Shared/Brand/Deep" })
+		check(result.code == 0, "push of a new nested path exits 0")
+		check(read(project .. "/src/shared/Brand/Deep.luau") == "return 'deep'\n", "new folder and module written")
+	end
+
+	section("errors")
+	do
+		local result = cli(project, { "push", "Workspace/Baseplate" })
+		check(result.code ~= 0, "pushing an unmapped instance fails")
+		check(string.find(result.stderr, "not mapped", 1, true) ~= nil, "error explains the instance is not mapped")
+
+		local missing = cli(project, { "pull", "ReplicatedStorage/Nope" })
+		check(missing.code ~= 0, "pulling an unknown path fails")
+	end
+
+	section("deleting in Studio, then pushing the instance")
+	do
+		studio:find("ReplicatedStorage/Shared/NewModule"):Destroy()
+		local result = cli(project, { "push", "ReplicatedStorage/Shared/NewModule" })
+		check(result.code == 0, "push of a deleted instance exits 0")
+		check(read(project .. "/src/shared/NewModule.luau") == nil, "its file is removed")
+		check(read(project .. "/src/shared/NewModule.meta.json") == nil, "its meta file is removed")
+	end
+
+	section("two Studio sessions")
+	do
+		local other = WORK .. "/other"
+		fs.writeDir(other)
+		write(other .. "/default.project.json", fs.readFile(project .. "/default.project.json"))
+		fs.writeDir(other .. "/src/shared")
+		fs.writeDir(other .. "/src/server")
+		fs.writeDir(other .. "/assets")
+		fs.writeFile(other .. "/assets/Map.rbxm", fs.readFile(project .. "/assets/Map.rbxm"))
+
+		local second = FakeStudio.new({ pluginDir = PLUGIN_DIR, port = PORT, placeName = "Second Place", placeId = 999, version = VERSION })
+		second.start()
+		task.wait(1.5)
+
+		local ambiguous = cli(other, { "status" })
+		check(ambiguous.code ~= 0, "two sessions without a target is an error")
+		check(string.find(ambiguous.stderr, "Second Place", 1, true) ~= nil, "the error lists the sessions")
+
+		local targeted = cli(other, { "status", "--place", "999", "--json" })
+		check(targeted.code == 0 and json(targeted).session.placeName == "Second Place", "--place picks the session")
+
+		second:stop()
+	end
+
+end)
+if not testsOk then
+	failures += 1
+	print("  FAIL: the test script errored: " .. tostring(testsError))
+end
+
+studio:stop()
+task.wait(1.2)
+
+print(string.format("\n%d checks, %d failed", checks, failures))
+if failures > 0 then
+	print("(test files kept in " .. WORK .. ")")
+	process.exit(1)
+end
+fs.removeDir(WORK)
+process.exit(0)

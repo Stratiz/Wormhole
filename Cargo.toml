@@ -1,0 +1,31 @@
+[package]
+name = "wormhole"
+version = "0.1.0"
+edition = "2024"
+description = "On-demand, agent-friendly sync between Rojo-style projects and Roblox Studio"
+license = "MIT"
+repository = "https://github.com/stratiz/wormhole"
+build = "build.rs"
+include = ["src/**/*", "plugin/**/*", "build.rs", "Cargo.toml", "README.md", "LICENSE"]
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+getrandom = "0.4.3"
+globset = "0.4.22"
+rbx_binary = "3.0.1"
+rbx_dom_weak = "4.2.0"
+rbx_xml = "3.0.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+tiny_http = "0.12.0"
+toml = "1.2.3"
+
+[build-dependencies]
+rbx_binary = "3.0.1"
+rbx_dom_weak = "4.2.0"
+
+[profile.release]
+lto = "thin"
+strip = true
