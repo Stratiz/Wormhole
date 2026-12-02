@@ -551,6 +551,32 @@ local testsOk, testsError = pcall(function()
 		second:stop()
 	end
 
+	section("services mapped with $path")
+	do
+		local services = WORK .. "/services"
+		write(services .. "/default.project.json", serde.encode("json", {
+			name = "Services",
+			tree = {
+				["$className"] = "DataModel",
+				ReplicatedFirst = { ["$path"] = "src/first" },
+				StarterPlayer = {
+					StarterPlayerScripts = { ["$path"] = "src/player" },
+				},
+			},
+		}, true))
+		write(services .. "/src/first/Loader.client.luau", "print('loader')\n")
+		write(services .. "/src/player/Main.client.luau", "print('player')\n")
+
+		local pulled = cli(services, { "pull" })
+		check(pulled.code == 0, "pulling services mapped with $path works")
+		check(not string.find(pulled.stderr, "skipped", 1, true), "no service is skipped")
+		local loader = studio:find("ReplicatedFirst/Loader")
+		check(loader and loader.ClassName == "LocalScript", "ReplicatedFirst gets its scripts")
+		local scripts = studio.game:GetService("StarterPlayer"):FindFirstChild("StarterPlayerScripts")
+		check(scripts and scripts.ClassName == "StarterPlayerScripts", "StarterPlayerScripts keeps its class")
+		check(studio:find("StarterPlayer/StarterPlayerScripts/Main") ~= nil, "StarterPlayerScripts gets its scripts")
+	end
+
 end)
 if not testsOk then
 	failures += 1
