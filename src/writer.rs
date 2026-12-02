@@ -221,7 +221,7 @@ impl<'a> Writer<'a> {
                     .map(|(base, _, _)| base.to_string())
                     .unwrap_or_default();
                 let meta_path = primary.with_file_name(format!("{base}.meta.json"));
-                self.write_meta(&meta_path, old_meta, node, MetaKind::Script(kind))?;
+                self.write_meta(&meta_path, old_meta, node, MetaKind::Script(kind), existing)?;
             }
             Repr::ScriptDir(kind) => {
                 self.ensure_dir(&primary)?;
@@ -258,6 +258,7 @@ impl<'a> Writer<'a> {
                     old_meta,
                     node,
                     MetaKind::Script(kind),
+                    existing,
                 )?;
                 self.mirror(&primary, existing_children, &node.children, path)?;
             }
@@ -280,6 +281,7 @@ impl<'a> Writer<'a> {
                     old_meta,
                     node,
                     MetaKind::Dir,
+                    existing,
                 )?;
                 self.mirror(&primary, existing_children, &node.children, path)?;
             }
@@ -295,6 +297,7 @@ impl<'a> Writer<'a> {
                     old_meta,
                     node,
                     MetaKind::Plain,
+                    existing,
                 )?;
             }
             Repr::Model { xml } => {
@@ -601,10 +604,19 @@ impl<'a> Writer<'a> {
         mut meta: Map<String, Value>,
         node: &WireNode,
         kind: MetaKind,
+        existing: Option<&Snap>,
     ) -> Result<()> {
         let mut properties = match meta.remove("properties") {
             Some(Value::Object(properties)) => properties,
             _ => Map::new(),
+        };
+        // A mount's project node already says these; the meta file need not repeat them.
+        let project_class = existing.and_then(|e| e.project_class.as_deref());
+        let project_says = |key: &str, value: &str| {
+            existing
+                .and_then(|e| e.project_properties.get(key))
+                .and_then(Value::as_str)
+                == Some(value)
         };
 
         if let MetaKind::Script(script_kind) = kind {
@@ -617,15 +629,20 @@ impl<'a> Writer<'a> {
                     .get("RunContext")
                     .and_then(Value::as_str)
                     .unwrap_or("Legacy");
-                if implied.unwrap_or("Legacy") != actual {
+                if implied.unwrap_or("Legacy") != actual && !project_says("RunContext", actual) {
                     properties.insert("RunContext".into(), Value::String(actual.into()));
                 }
             }
             if node.class_name != "ModuleScript" {
-                properties.remove("Enabled");
+                // Keep the file's spelling: Rojo meta files use either Enabled or Disabled.
+                let spelled_enabled = properties.remove("Enabled").is_some();
                 properties.remove("Disabled");
                 if node.properties.get("Disabled") == Some(&Value::Bool(true)) {
-                    properties.insert("Disabled".into(), Value::Bool(true));
+                    if spelled_enabled {
+                        properties.insert("Enabled".into(), Value::Bool(false));
+                    } else {
+                        properties.insert("Disabled".into(), Value::Bool(true));
+                    }
                 }
             }
         }
@@ -647,7 +664,7 @@ impl<'a> Writer<'a> {
         }
 
         if matches!(kind, MetaKind::Dir) {
-            if node.class_name == "Folder" {
+            if node.class_name == "Folder" || project_class == Some(node.class_name.as_str()) {
                 meta.remove("className");
             } else {
                 meta.insert("className".into(), Value::String(node.class_name.clone()));
@@ -1041,6 +1058,80 @@ mod tests {
         assert!(project.exists("src/C.client.luau"));
         assert!(!project.exists("src/C.meta.json"));
         assert!(project.exists("src/L.local.luau"));
+    }
+
+    #[test]
+    fn meta_files_skip_what_the_project_declares() {
+        let project = TempProject::new(
+            r#"{"name": "T", "tree": {"$className": "DataModel",
+                "ReplicatedFirst": {"$path": "first"},
+                "ServerStorage": {"Source": {"$path": "server", "$properties": {"RunContext": "Server"}}}}}"#,
+        );
+        project
+            .write("first/Loader.client.luau", "")
+            .write("server/init.server.luau", "")
+            .write("server/Animate.client.luau", "")
+            .write(
+                "server/Animate.meta.json",
+                r#"{"properties": {"Enabled": false}}"#,
+            );
+        let (p, root, _) = project.load();
+        let mut writer = Writer::new(&p, &root, false);
+
+        let loader = WireNode {
+            name: "Loader".into(),
+            class_name: "LocalScript".into(),
+            source: Some("print(1)".into()),
+            ..WireNode::default()
+        };
+        let first = WireNode {
+            name: "ReplicatedFirst".into(),
+            class_name: "ReplicatedFirst".into(),
+            children: vec![loader],
+            ..WireNode::default()
+        };
+        writer.push(&root, &segments("ReplicatedFirst"), &first);
+
+        let mut animate = WireNode {
+            name: "Animate".into(),
+            class_name: "LocalScript".into(),
+            source: Some(String::new()),
+            ..WireNode::default()
+        };
+        animate.properties.insert("Disabled".into(), true.into());
+        let mut source = WireNode {
+            name: "Source".into(),
+            class_name: "Script".into(),
+            source: Some("print(2)".into()),
+            children: vec![animate],
+            ..WireNode::default()
+        };
+        source
+            .properties
+            .insert("RunContext".into(), "Server".into());
+        writer.push(&root, &segments("ServerStorage/Source"), &source);
+
+        assert!(
+            writer.report.errors.is_empty(),
+            "{:?}",
+            writer.report.errors
+        );
+        assert_eq!(
+            project.read("first/Loader.client.luau").as_deref(),
+            Some("print(1)")
+        );
+        assert!(!project.exists("first/init.meta.json"));
+        assert_eq!(
+            project.read("server/init.server.luau").as_deref(),
+            Some("print(2)")
+        );
+        assert!(!project.exists("server/init.meta.json"));
+        let animate_meta: Value =
+            serde_json::from_str(&project.read("server/Animate.meta.json").unwrap()).unwrap();
+        assert_eq!(
+            animate_meta,
+            serde_json::json!({"properties": {"Enabled": false}})
+        );
     }
 
     #[test]

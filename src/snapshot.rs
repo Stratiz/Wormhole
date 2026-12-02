@@ -29,6 +29,11 @@ pub struct Snap {
     /// True when the instance is declared in a project file (as opposed to
     /// being discovered on disk). Pushes never move or delete these.
     pub mount: bool,
+    /// The class a mount gets from its project node (`$className`, or the class
+    /// Rojo infers from its name), so push does not repeat it in a meta file.
+    pub project_class: Option<String>,
+    /// A mount's `$properties`, for the same reason.
+    pub project_properties: Map<String, Value>,
 }
 
 /// Where an instance lives on disk.
@@ -243,6 +248,8 @@ impl Snap {
             ignore_unknown_instances: false,
             backing,
             mount: false,
+            project_class: None,
+            project_properties: Map::new(),
         }
     }
 
@@ -437,6 +444,13 @@ impl Builder {
 
         snap.name = name.to_string();
         snap.mount = true;
+        snap.project_class = node
+            .class_name
+            .as_deref()
+            .or(inferred)
+            .filter(|class_name| *class_name == snap.class_name)
+            .map(str::to_string);
+        snap.project_properties = node.properties.clone();
         snap.ignore_unknown_instances = node.ignore_unknown_instances.unwrap_or(!has_path);
         for (key, value) in &node.properties {
             if key == "Tags"
