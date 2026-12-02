@@ -29,6 +29,11 @@ pub struct Snap {
     /// True when the instance is declared in a project file (as opposed to
     /// being discovered on disk). Pushes never move or delete these.
     pub mount: bool,
+    /// The class a mount gets from its project node (`$className`, or the class
+    /// Rojo infers from its name), so push does not repeat it in a meta file.
+    pub project_class: Option<String>,
+    /// A mount's `$properties`, for the same reason.
+    pub project_properties: Map<String, Value>,
 }
 
 /// Where an instance lives on disk.
@@ -243,6 +248,8 @@ impl Snap {
             ignore_unknown_instances: false,
             backing,
             mount: false,
+            project_class: None,
+            project_properties: Map::new(),
         }
     }
 
@@ -326,6 +333,18 @@ impl Snap {
     }
 }
 
+/// The class Rojo gives a project node that names none, even when its `$path`
+/// is a directory: services under the DataModel, StarterPlayer's two script
+/// containers and Workspace's Terrain.
+fn inferred_class<'a>(name: &'a str, parent_class: Option<&str>) -> Option<&'a str> {
+    match (parent_class, name) {
+        (Some("DataModel"), _) => Some(name),
+        (Some("StarterPlayer"), "StarterPlayerScripts" | "StarterCharacterScripts") => Some(name),
+        (Some("Workspace"), "Terrain") => Some(name),
+        _ => None,
+    }
+}
+
 pub fn tags_from_value(value: &Value) -> Option<Vec<String>> {
     let items = match value {
         Value::Array(items) => items,
@@ -394,12 +413,13 @@ impl Builder {
         };
 
         let has_path = snap.is_some();
+        let inferred = inferred_class(name, parent_class);
         let mut snap = match snap.take() {
             Some(mut snap) => {
-                if let Some(class_name) = &node.class_name {
+                if let Some(class_name) = node.class_name.as_deref().or(inferred) {
                     if snap.class_name == "Folder" && matches!(snap.backing, Backing::Dir { .. }) {
-                        snap.class_name = class_name.clone();
-                    } else if *class_name != snap.class_name {
+                        snap.class_name = class_name.to_string();
+                    } else if node.class_name.is_some() && class_name != snap.class_name {
                         self.warnings.push(format!(
                             "{name}: $className {class_name} ignored because $path defines a {}",
                             snap.class_name
@@ -409,12 +429,11 @@ impl Builder {
                 snap
             }
             None => {
-                let class_name = match (&node.class_name, parent_class) {
+                let class_name = match (&node.class_name, inferred) {
                     (Some(class_name), _) => class_name.clone(),
-                    // Children of the DataModel are services named after their class.
-                    (None, Some("DataModel")) => name.to_string(),
-                    (None, _) if node.path_optional => return Ok(None),
-                    (None, _) => bail!(
+                    (None, Some(class_name)) => class_name.to_string(),
+                    (None, None) if node.path_optional => return Ok(None),
+                    (None, None) => bail!(
                         "{name}: project nodes need a $className or a $path (in {})",
                         project.file.display()
                     ),
@@ -425,6 +444,13 @@ impl Builder {
 
         snap.name = name.to_string();
         snap.mount = true;
+        snap.project_class = node
+            .class_name
+            .as_deref()
+            .or(inferred)
+            .filter(|class_name| *class_name == snap.class_name)
+            .map(str::to_string);
+        snap.project_properties = node.properties.clone();
         snap.ignore_unknown_instances = node.ignore_unknown_instances.unwrap_or(!has_path);
         for (key, value) in &node.properties {
             if key == "Tags"
@@ -947,6 +973,37 @@ mod tests {
         assert_eq!(context("B"), ("Script".into(), "Client".into()));
         assert_eq!(context("C"), ("Script".into(), "Legacy".into()));
         assert_eq!(context("D"), ("Script".into(), "Plugin".into()));
+    }
+
+    #[test]
+    fn infers_service_classes_like_rojo() {
+        let project = TempProject::new(
+            r#"{"name": "T", "tree": {"$className": "DataModel",
+                "ReplicatedFirst": {"$path": "first"},
+                "StarterPlayer": {
+                    "StarterPlayerScripts": {"$path": "player"},
+                    "StarterCharacterScripts": {}
+                },
+                "ReplicatedStorage": {"Shared": {"$path": "shared"}}}}"#,
+        );
+        project
+            .write("first/Loader.client.luau", "")
+            .write("player/Main.client.luau", "")
+            .write("shared/A.luau", "return 1");
+        let (_, root, warnings) = project.load();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let class = |path: &str| root.find(&segments(path)).unwrap().class_name.clone();
+        assert_eq!(class("ReplicatedFirst"), "ReplicatedFirst");
+        assert_eq!(class("StarterPlayer"), "StarterPlayer");
+        assert_eq!(
+            class("StarterPlayer/StarterPlayerScripts"),
+            "StarterPlayerScripts"
+        );
+        assert_eq!(
+            class("StarterPlayer/StarterCharacterScripts"),
+            "StarterCharacterScripts"
+        );
+        assert_eq!(class("ReplicatedStorage/Shared"), "Folder");
     }
 
     #[test]
