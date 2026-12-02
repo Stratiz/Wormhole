@@ -118,6 +118,23 @@ pub struct SessionInfo {
     pub place_name: String,
     pub plugin_version: String,
     pub protocol: u32,
+    /// What Studio's content was last synced with. None until the first
+    /// pull or push since the plugin started (it is kept in memory only).
+    pub last_sync: Option<SyncSource>,
+}
+
+/// The project (and git state) a pull or push synced Studio with.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SyncSource {
+    /// Absolute path of the project file.
+    pub project: String,
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+    /// "pull" or "push".
+    pub kind: String,
+    /// Unix time in seconds.
+    pub at: u64,
 }
 
 impl SessionInfo {

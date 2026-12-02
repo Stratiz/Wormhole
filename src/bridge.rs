@@ -51,12 +51,14 @@ enum Incoming {
 
 /// Sends one command to Studio and returns the plugin's result.
 ///
-/// `on_result` runs when the result arrives, before the plugin is answered;
-/// its return value is sent back to the plugin as the reply.
+/// `before_dispatch` sees the chosen session before the command is sent and
+/// can refuse it. `on_result` runs when the result arrives, before the plugin
+/// is answered; its return value is sent back to the plugin as the reply.
 pub fn run(
     options: &BridgeOptions,
     kind: &str,
     mut payload: Map<String, Value>,
+    before_dispatch: &mut dyn FnMut(&SessionInfo) -> Result<()>,
     on_result: &mut dyn FnMut(&SessionInfo, &Value) -> Value,
 ) -> Result<Outcome> {
     let server = bind(options)?;
@@ -148,7 +150,12 @@ pub fn run(
         if chosen.is_none() {
             if let Some(index) = pick(options, sticky.as_deref(), &seen, &held, first_poll) {
                 let (request, session, _) = held.remove(index);
-                check_protocol(&session)?;
+                let accepted = check_protocol(&session).and_then(|()| before_dispatch(&session));
+                if let Err(error) = accepted {
+                    respond_json(request, 200, r#"{"command":null}"#);
+                    release(&mut held);
+                    return Err(error);
+                }
                 respond_json(request, 200, &command_body);
                 if !options.quiet && session.plugin_version != env!("CARGO_PKG_VERSION") {
                     eprintln!(

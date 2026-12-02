@@ -1,4 +1,6 @@
+mod baseline;
 mod bridge;
+mod git;
 mod luau_literal;
 mod models;
 mod plugin;
@@ -6,6 +8,7 @@ mod project;
 mod protocol;
 mod resolve;
 mod snapshot;
+mod sync;
 #[cfg(test)]
 mod test_util;
 mod writer;
@@ -18,11 +21,12 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value, json};
 
+use crate::baseline::Baseline;
 use crate::bridge::{BridgeOptions, Outcome};
 use crate::project::Project;
 use crate::protocol::{
     DEFAULT_PORT, ExecResult, PingResult, PullResult, PullTarget, PushResult, PushTarget,
-    display_path,
+    SyncSource, display_path,
 };
 use crate::snapshot::{Backing, Builder, Snap};
 use crate::writer::Writer;
@@ -75,6 +79,10 @@ enum Command {
         /// Report what would change without writing files.
         #[arg(long)]
         dry_run: bool,
+        /// Write Studio's version even over files that changed since Studio last
+        /// got them, or when Studio holds another worktree's content.
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         studio: StudioArgs,
     },
@@ -203,8 +211,9 @@ fn run(cli: Cli) -> Result<bool> {
             all,
             project,
             dry_run,
+            force,
             studio,
-        } => push(&targets, all, &project, dry_run, &studio),
+        } => push(&targets, all, &project, dry_run, force, &studio),
         Command::Exec {
             code,
             project,
@@ -328,15 +337,19 @@ fn pull(
         }
     };
     let mut pull_targets = Vec::new();
+    let mut pulled: Vec<&Snap> = Vec::new();
+    let mut full = targets.is_empty();
     if targets.is_empty() {
         whole(&mut pull_targets);
     }
     for arg in targets {
         let path = resolve::existing_target(root, project, arg)?;
         if path.is_empty() {
+            full = true;
             whole(&mut pull_targets);
         } else {
             let snap = root.find(&path).expect("resolved targets exist");
+            pulled.push(snap);
             pull_targets.push(PullTarget {
                 path,
                 node: snap.to_wire(&project.dir),
@@ -344,20 +357,48 @@ fn pull(
         }
     }
 
+    let git = git::info(&project.dir);
     let mut payload = Map::new();
     payload.insert("targets".into(), serde_json::to_value(&pull_targets)?);
     payload.insert("dryRun".into(), Value::Bool(dry_run));
     payload.insert("project".into(), Value::String(project.name.clone()));
+    payload.insert(
+        "source".into(),
+        serde_json::to_value(sync::source_here(project, &git, "pull"))?,
+    );
 
     let started = Instant::now();
+    let mut previous: Option<SyncSource> = None;
     let Outcome { session, result } = bridge::run(
         &bridge_options(studio, Some(project)),
         "pull",
         payload,
+        &mut |session| {
+            previous = session.last_sync.clone();
+            Ok(())
+        },
         &mut |_, _| json!({ "ok": true }),
     )?;
     let result: PullResult =
         serde_json::from_value(result).context("the plugin sent an unexpected pull result")?;
+
+    // Studio now holds these files: remember them for push and staleness checks.
+    let mut record_warning = None;
+    if result.ok && !dry_run {
+        let mut baseline = Baseline::load(project, &git);
+        if full {
+            baseline.record_pull(project, &[root], true);
+        } else {
+            baseline.record_pull(project, &pulled, false);
+        }
+        if let Err(error) = baseline.save() {
+            record_warning = Some(format!("could not save Wormhole's sync record: {error:#}"));
+        }
+    }
+    let switched = previous
+        .as_ref()
+        .filter(|_| result.ok && !dry_run)
+        .and_then(|source| sync::switch_message(source, project, &git));
 
     if studio.json {
         println!(
@@ -365,10 +406,14 @@ fn pull(
             serde_json::to_string_pretty(&json!({
                 "session": session,
                 "result": result,
+                "previousSync": previous,
                 "projectWarnings": warnings,
             }))?
         );
         return Ok(result.ok);
+    }
+    if let Some(warning) = record_warning {
+        eprintln!("warning: {warning}");
     }
 
     for warning in warnings {
@@ -402,6 +447,9 @@ fn pull(
         "  {} {would}created, {} {would}updated, {} {would}removed, {} unchanged",
         result.created, result.updated, result.removed, result.unchanged
     );
+    if let Some(message) = switched {
+        println!("  {message}");
+    }
     for warning in &result.warnings {
         eprintln!("warning: {warning}");
     }
@@ -413,6 +461,7 @@ fn push(
     all: bool,
     project_args: &ProjectArgs,
     dry_run: bool,
+    force: bool,
     studio: &StudioArgs,
 ) -> Result<bool> {
     let loaded = load(project_args)?;
@@ -454,27 +503,39 @@ fn push(
     let mut payload = Map::new();
     payload.insert("targets".into(), serde_json::to_value(&push_targets)?);
 
-    // Files are written as soon as Studio's export arrives, and the reply tells the
-    // plugin the fingerprint of every model now on disk so later pulls can skip them.
+    // Files are written as soon as Studio's export arrives. First a dry run finds
+    // files that changed since Studio last got them (Studio's copy would be
+    // older); unless --force, those stop the push before anything is written.
+    // The reply tells the plugin the fingerprint of every model now on disk, so
+    // later pulls can skip them, and that Studio now matches this project.
     let started = Instant::now();
+    let git = git::info(&project.dir);
+    let mut baseline = Baseline::load(project, &git);
     let mut writer = Writer::new(project, root, dry_run);
-    let mut failure: Option<String> = None;
+    let mut conflicts = Vec::new();
+    let mut failure: Option<anyhow::Error> = None;
     let outcome = bridge::run(
         &bridge_options(studio, Some(project)),
         "push",
         payload,
+        &mut |session| match &session.last_sync {
+            Some(source) if !force && !sync::same_project(source, project) => {
+                Err(sync::other_project_error(source, project, &git))
+            }
+            _ => Ok(()),
+        },
         &mut |_, body| {
             let result: PushResult = match serde_json::from_value(body.clone()) {
                 Ok(result) => result,
                 Err(error) => {
-                    failure = Some(format!(
+                    failure = Some(anyhow::anyhow!(
                         "the plugin sent an unexpected push result: {error}"
                     ));
                     return json!({ "ok": false });
                 }
             };
             if !result.ok {
-                failure = Some(format!(
+                failure = Some(anyhow::anyhow!(
                     "Studio could not export the instances: {}",
                     result
                         .error
@@ -483,35 +544,62 @@ fn push(
                 ));
                 return json!({ "ok": false });
             }
-            for target in &result.targets {
-                match (&target.node, &target.error) {
-                    (_, Some(error)) => writer
-                        .report
-                        .errors
-                        .push(format!("{}: {error}", display_path(&target.path))),
-                    (Some(node), None) => writer.push(root, &target.path, node),
-                    (None, None) if target.parent_exists => writer.delete(root, &target.path),
-                    (None, None) => writer.report.errors.push(format!(
-                        "{}: neither it nor its parent exists in Studio (pull first?)",
-                        display_path(&target.path)
-                    )),
+            let apply = |writer: &mut Writer| {
+                for target in &result.targets {
+                    match (&target.node, &target.error) {
+                        (_, Some(error)) => writer
+                            .report
+                            .errors
+                            .push(format!("{}: {error}", display_path(&target.path))),
+                        (Some(node), None) => writer.push(root, &target.path, node),
+                        (None, None) if target.parent_exists => writer.delete(root, &target.path),
+                        (None, None) => writer.report.errors.push(format!(
+                            "{}: neither it nor its parent exists in Studio (pull first?)",
+                            display_path(&target.path)
+                        )),
+                    }
                 }
+                writer
+                    .report
+                    .warnings
+                    .extend(result.warnings.iter().cloned());
+            };
+
+            let mut preview = Writer::new(project, root, true);
+            apply(&mut preview);
+            conflicts = baseline.conflicts(project, &preview.report);
+            if dry_run {
+                writer = preview;
+                return json!({ "ok": true });
             }
-            writer
-                .report
-                .warnings
-                .extend(result.warnings.iter().cloned());
+            if !conflicts.is_empty() && !force {
+                failure = Some(sync::conflict_error(&conflicts));
+                return json!({ "ok": false });
+            }
+
+            apply(&mut writer);
             let fingerprints: Vec<Value> = writer
                 .report
                 .model_fingerprints
                 .iter()
                 .map(|(path, fingerprint)| json!({ "path": path, "fingerprint": fingerprint }))
                 .collect();
-            json!({ "ok": true, "modelFingerprints": fingerprints })
+            json!({
+                "ok": true,
+                "modelFingerprints": fingerprints,
+                "source": sync::source_here(project, &git, "push"),
+            })
         },
     )?;
-    if let Some(message) = failure {
-        bail!(message);
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let mut record_warning = None;
+    if !dry_run {
+        baseline.record_push(project, &writer.report);
+        if let Err(error) = baseline.save() {
+            record_warning = Some(format!("could not save Wormhole's sync record: {error:#}"));
+        }
     }
     let session = outcome.session;
     let report = writer.report;
@@ -524,6 +612,7 @@ fn push(
                 "session": session,
                 "dryRun": dry_run,
                 "report": report,
+                "conflicts": conflicts,
                 "notes": notes,
                 "projectWarnings": warnings,
             }))?
@@ -565,8 +654,19 @@ fn push(
         report.deleted.len(),
         report.unchanged
     );
-    for warning in &report.warnings {
+    for warning in report.warnings.iter().chain(&record_warning) {
         eprintln!("warning: {warning}");
+    }
+    if !conflicts.is_empty() {
+        let what = if dry_run {
+            "a real push would refuse (or need --force) because these changed since Studio last got them"
+        } else {
+            "--force overwrote files that changed since Studio last got them"
+        };
+        eprintln!("warning: {what}:");
+        for conflict in &conflicts {
+            eprintln!("  {} ({})", conflict.file, conflict.reason);
+        }
     }
     for error in &report.errors {
         eprintln!("error: {error}");
@@ -608,24 +708,47 @@ fn exec(code: &str, project_args: &ProjectArgs, studio: &StudioArgs) -> Result<b
     payload.insert("chunkName".into(), Value::String(format!("={chunk_name}")));
     payload.insert("timeout".into(), json!(limit));
 
-    let project = Project::locate(project_args.project.as_deref())
-        .ok()
-        .and_then(|file| Project::load(&file).ok());
+    let loaded = load(project_args).ok();
+    let project = loaded.as_ref().map(|loaded| &loaded.project);
     let Outcome { session, result } = bridge::run(
-        &bridge_options(studio, project.as_ref()),
+        &bridge_options(studio, project),
         "exec",
         payload,
+        &mut |_| Ok(()),
         &mut |_, _| json!({ "ok": true }),
     )?;
     let result: ExecResult =
         serde_json::from_value(result).context("the plugin sent an unexpected exec result")?;
 
+    // Warn when Studio isn't running this directory's current code.
+    let notes = match &loaded {
+        Some(loaded) => {
+            let git = git::info(&loaded.project.dir);
+            let freshness = sync::freshness(
+                &loaded.project,
+                &loaded.root,
+                &git,
+                session.last_sync.as_ref(),
+            );
+            sync::staleness_notes(&freshness, &loaded.project)
+        }
+        None => Vec::new(),
+    };
+
     if studio.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({ "session": session, "result": result }))?
+            serde_json::to_string_pretty(
+                &json!({ "session": session, "result": result, "notes": notes })
+            )?
         );
         return Ok(result.ok);
+    }
+    if let Some((first, rest)) = notes.split_first() {
+        eprintln!("note: {first}");
+        for line in rest {
+            eprintln!("{line}");
+        }
     }
 
     for line in &result.output {
@@ -651,29 +774,62 @@ fn exec(code: &str, project_args: &ProjectArgs, studio: &StudioArgs) -> Result<b
 }
 
 fn status(project_args: &ProjectArgs, studio: &StudioArgs) -> Result<bool> {
-    let project = Project::locate(project_args.project.as_deref())
-        .ok()
-        .and_then(|file| Project::load(&file).ok());
+    let loaded = load(project_args).ok();
+    let project = loaded.as_ref().map(|loaded| &loaded.project);
     let started = Instant::now();
     let Outcome { session, result } = bridge::run(
-        &bridge_options(studio, project.as_ref()),
+        &bridge_options(studio, project),
         "ping",
         Map::new(),
+        &mut |_| Ok(()),
         &mut |_, _| json!({ "ok": true }),
     )?;
     let result: PingResult = serde_json::from_value(result).unwrap_or_default();
+    let elapsed = started.elapsed().as_secs_f32();
+
+    let here = loaded.as_ref().map(|loaded| {
+        let git = git::info(&loaded.project.dir);
+        let freshness = sync::freshness(
+            &loaded.project,
+            &loaded.root,
+            &git,
+            session.last_sync.as_ref(),
+        );
+        (loaded, git, freshness)
+    });
+
     if studio.json {
+        let (project_json, drift) = match &here {
+            Some((loaded, git, freshness)) => (
+                json!({
+                    "file": loaded.project.file,
+                    "branch": git.branch,
+                    "commit": git.commit,
+                }),
+                match freshness {
+                    sync::Freshness::ThisProject(_, drift) => serde_json::to_value(drift)?,
+                    _ => Value::Null,
+                },
+            ),
+            None => (Value::Null, Value::Null),
+        };
+        let holds_this_project = here
+            .as_ref()
+            .map(|(_, _, freshness)| matches!(freshness, sync::Freshness::ThisProject(..)));
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({ "session": session, "result": result }))?
+            serde_json::to_string_pretty(&json!({
+                "session": session,
+                "result": result,
+                "project": project_json,
+                "studioHoldsThisProject": holds_this_project,
+                "drift": drift,
+            }))?
         );
         return Ok(true);
     }
-    println!(
-        "Connected to {} in {:.1}s",
-        session.describe(),
-        started.elapsed().as_secs_f32()
-    );
+
+    println!("Connected to {} in {elapsed:.1}s", session.describe());
     println!(
         "  plugin v{} (protocol {}), CLI v{}",
         session.plugin_version,
@@ -683,8 +839,47 @@ fn status(project_args: &ProjectArgs, studio: &StudioArgs) -> Result<bool> {
     if let Some(version) = result.studio_version {
         println!("  Studio {version}");
     }
-    if let Some(project) = project {
-        println!("  project {}", project.file.display());
+    let Some((loaded, git, freshness)) = here else {
+        if let Some(source) = &session.last_sync {
+            println!("  Studio holds {}", sync::describe_source(source, None));
+        }
+        return Ok(true);
+    };
+    let branch = git::describe(git.branch.as_deref(), git.commit.as_deref());
+    println!(
+        "  project {}{}",
+        loaded.project.file.display(),
+        if branch.is_empty() {
+            String::new()
+        } else {
+            format!(" ({branch})")
+        }
+    );
+    match &freshness {
+        sync::Freshness::Unknown => println!(
+            "  Studio holds: unknown (nothing synced since Studio started); run `wormhole pull` before relying on it"
+        ),
+        sync::Freshness::OtherProject(source) => println!(
+            "  Studio holds: {}\n  Run `wormhole pull` here to switch Studio to this project.",
+            sync::describe_source(source, Some(&loaded.project))
+        ),
+        sync::Freshness::ThisProject(source, drift) => {
+            println!(
+                "  Studio holds: {}",
+                sync::describe_source(source, Some(&loaded.project))
+            );
+            if drift.never_synced || drift.is_empty() {
+                println!("  In sync: no files changed since Studio last got them");
+            } else {
+                println!(
+                    "  {} file(s) changed since Studio last got them; run `wormhole pull`:",
+                    drift.count()
+                );
+                for line in drift.sample(10) {
+                    println!("    {line}");
+                }
+            }
+        }
     }
     Ok(true)
 }

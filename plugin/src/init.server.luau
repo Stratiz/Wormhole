@@ -13,6 +13,7 @@ local Services = require(script.Services)
 local Http = require(script.Http)
 local Commands = require(script.Commands)
 local ModelCache = require(script.ModelCache)
+local State = require(script.State)
 local Tree = require(script.Tree)
 
 -- Only the edit DataModel talks to the CLI, never play-test copies.
@@ -43,13 +44,24 @@ local function sessionInfo()
 		placeName = place.placeName,
 		pluginVersion = Config.version,
 		protocol = Config.protocol,
+		lastSync = State.lastSync,
 	}
 end
 
 local function applyReply(reply: any)
+	if type(reply) ~= "table" then
+		return
+	end
+	-- A push only syncs what it pushed, so it keeps the last pull's branch
+	-- unless Studio's content came from somewhere else until now (a forced
+	-- push from another worktree) or from nowhere known.
+	local source = reply.source
+	if type(source) == "table" and (State.lastSync == nil or State.lastSync.project ~= source.project) then
+		State.lastSync = source
+	end
 	-- After a push the CLI reports the fingerprint of every model file it
 	-- wrote or kept, so the next pull knows those instances are up to date.
-	if type(reply) ~= "table" or type(reply.modelFingerprints) ~= "table" then
+	if type(reply.modelFingerprints) ~= "table" then
 		return
 	end
 	for _, entry in reply.modelFingerprints do

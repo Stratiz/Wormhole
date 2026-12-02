@@ -72,6 +72,16 @@ local function cli(projectDir: string, args: { string }, env: { [string]: string
 	return result
 end
 
+local function git(dir: string, args: { string })
+	local full = { "-c", "user.name=Wormhole Test", "-c", "user.email=test@example.com" }
+	table.move(args, 1, #args, #full + 1, full)
+	local result = process.spawn("git", full, { cwd = dir })
+	if not result.ok then
+		error("git " .. table.concat(args, " ") .. " failed: " .. result.stderr)
+	end
+	return result
+end
+
 local function json(result): any
 	local ok, value = pcall(serde.decode, "json", result.stdout)
 	return if ok then value else {}
@@ -123,6 +133,11 @@ do
 	part.Parent = map
 	write(project .. "/assets/Map.rbxm", roblox.serializeModel({ map }))
 end
+
+-- The fixture is its own repository, so Wormhole keeps its records in its .git.
+git(project, { "init", "-q", "-b", "main" })
+git(project, { "add", "-A" })
+git(project, { "commit", "-q", "-m", "fixture" })
 
 -- Studio ---------------------------------------------------------------------
 
@@ -400,6 +415,97 @@ local testsOk, testsError = pcall(function()
 		check(body.result and body.result.ok == true, "json result reports ok")
 		check(body.result and body.result.output and body.result.output[1].text == "x", "json result has the output")
 		check(body.result and body.result.returns and body.result.returns[1] == '{"a":1}', "tables are returned as JSON")
+	end
+
+	section("status knows what Studio holds")
+	do
+		local result = cli(project, { "status", "--json" })
+		local body = json(result)
+		check(body.studioHoldsThisProject == true, "Studio holds this project after syncing")
+		check(body.drift and #body.drift.changed == 0 and #body.drift.added == 0, "nothing changed since the last sync")
+		check(body.project and body.project.branch == "main", "status reports the branch")
+	end
+
+	section("git checkout without a pull")
+	do
+		git(project, { "add", "-A" })
+		git(project, { "commit", "-q", "-m", "synced state" })
+		git(project, { "checkout", "-q", "-b", "feature" })
+		write(project .. "/src/shared/Lib/Helper.luau", "return 43 -- feature\n")
+		write(project .. "/src/shared/FeatureOnly.luau", "return 'feature'\n")
+		git(project, { "add", "-A" })
+		git(project, { "commit", "-q", "-m", "feature work" })
+		git(project, { "checkout", "-q", "main" })
+		git(project, { "checkout", "-q", "feature" })
+
+		local status = cli(project, { "status", "--json" })
+		local drift = json(status).drift or {}
+		check(table.find(drift.changed or {}, "src/shared/Lib/Helper.luau") ~= nil, "status lists files changed by the checkout")
+		check(table.find(drift.added or {}, "src/shared/FeatureOnly.luau") ~= nil, "status lists files added by the checkout")
+
+		local exec = cli(project, { "exec", "return 1" })
+		check(string.find(exec.stderr, "changed since Studio last got them", 1, true) ~= nil, "exec warns that Studio runs older code")
+
+		studio:find("ReplicatedStorage/Shared/Util").Source = "return 'edited after checkout'\n"
+		local preview = cli(project, { "push", "ReplicatedStorage/Shared", "--dry-run" })
+		check(preview.code == 0, "a dry run still works")
+		check(string.find(preview.stderr, "a real push would refuse", 1, true) ~= nil, "the dry run warns about the conflict")
+
+		local refused = cli(project, { "push", "ReplicatedStorage/Shared" })
+		check(refused.code == 1, "push refuses to overwrite files Studio has older copies of")
+		check(string.find(refused.stderr, "src/shared/Lib/Helper.luau", 1, true) ~= nil, "the refusal names the changed file")
+		check(string.find(refused.stderr, "src/shared/FeatureOnly.luau", 1, true) ~= nil, "the refusal names the file Studio never had")
+		check(string.find(refused.stderr, "narrower target", 1, true) ~= nil, "the refusal suggests a narrower push")
+		check(read(project .. "/src/shared/Lib/Helper.luau") == "return 43 -- feature\n", "the changed file is untouched")
+		check(read(project .. "/src/shared/FeatureOnly.luau") ~= nil, "the new file is not deleted")
+		check(not string.find(read(project .. "/src/shared/Util/init.luau") or "", "edited after checkout", 1, true), "nothing at all was written")
+
+		local narrow = cli(project, { "push", "ReplicatedStorage/Shared/Util" })
+		check(narrow.code == 0, "a narrower push of only the edited instance goes through")
+		check(read(project .. "/src/shared/Util/init.luau") == "return 'edited after checkout'\n", "the narrow push saves the edit")
+
+		local pulled = cli(project, { "pull" })
+		check(pulled.code == 0, "pulling the branch works")
+		check(string.find(pulled.stdout, "Studio switched from branch main", 1, true) ~= nil, "pull reports the branch switch")
+		check(studio:find("ReplicatedStorage/Shared/FeatureOnly") ~= nil, "Studio has the branch's files")
+
+		studio:find("ReplicatedStorage/Shared/Util").Source = "return 'edited after pull'\n"
+		local pushed = cli(project, { "push", "ReplicatedStorage/Shared" })
+		check(pushed.code == 0, "after pulling, the push goes through")
+		check(read(project .. "/src/shared/Util/init.luau") == "return 'edited after pull'\n", "the Studio edit is saved")
+		check(read(project .. "/src/shared/Lib/Helper.luau") == "return 43 -- feature\n", "the branch's file survives")
+	end
+
+	section("switching worktrees")
+	do
+		git(project, { "add", "-A" })
+		git(project, { "commit", "-q", "-m", "after push" })
+		local other = WORK .. "/game-wt2"
+		git(project, { "worktree", "add", "-q", "-b", "wt2", other })
+		write(other .. "/src/server/Client.client.luau", "print('client from wt2')\n")
+
+		local pulled = cli(other, { "pull" })
+		check(pulled.code == 0, "pulling another worktree works")
+		check(string.find(pulled.stdout, "Studio switched to this project", 1, true) ~= nil, "pull reports switching worktrees")
+
+		local status = cli(project, { "status", "--json" })
+		check(json(status).studioHoldsThisProject == false, "the first worktree's status says Studio holds another project")
+		local readable = cli(project, { "status" })
+		check(string.find(readable.stdout, "Run `wormhole pull` here to switch Studio", 1, true) ~= nil, "status says how to switch")
+
+		local exec = cli(project, { "exec", "return 1" })
+		check(string.find(exec.stderr, "game-wt2", 1, true) ~= nil, "exec says Studio holds the other worktree")
+
+		local before = read(project .. "/src/server/Client.client.luau")
+		local refused = cli(project, { "push", "ServerScriptService/Server" })
+		check(refused.code == 1, "push from the other worktree is refused")
+		check(string.find(refused.stderr, "game-wt2", 1, true) ~= nil, "the refusal names the worktree Studio holds")
+		check(read(project .. "/src/server/Client.client.luau") == before, "no files were written")
+
+		local forced = cli(project, { "push", "ServerScriptService/Server", "--force" })
+		check(forced.code == 0, "--force pushes anyway")
+		check(read(project .. "/src/server/Client.client.luau") == "print('client from wt2')\n", "--force copies Studio's content")
+		check(json(cli(project, { "status", "--json" })).studioHoldsThisProject == true, "after pushing, Studio matches this project")
 	end
 
 	section("two commands at once")

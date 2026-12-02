@@ -13,6 +13,7 @@ local Scripts = require(script.Parent.Scripts)
 local Tree = require(script.Parent.Tree)
 local Base64 = require(script.Parent.Base64)
 local ModelCache = require(script.Parent.ModelCache)
+local State = require(script.Parent.State)
 
 local MAX_CHANGES = 500
 
@@ -347,6 +348,9 @@ function Pull.run(command: any): any
 	if recording then
 		local operation = if ok then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
 		pcall(history.FinishRecording, history, recording, operation)
+	end
+	if ok and not ctx.dryRun and type(command.source) == "table" then
+		State.lastSync = command.source
 	end
 
 	return {

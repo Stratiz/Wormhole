@@ -37,6 +37,17 @@ Wormhole has no server to keep alive:
 
 When no command is running nothing listens on the port, so the plugin's polls fail instantly and silently. When several commands run at once (several agents), they queue for the port and run one after another.
 
+### Switching branches and worktrees
+
+There's nothing to restart. Studio holds whatever was last pulled, and every command reads the files in the directory it runs from, so switching is `wormhole pull` from the new branch or worktree.
+
+Wormhole remembers which project, branch and commit Studio was last synced with (the plugin reports it with every poll). Each worktree also has a record of what its files looked like when Studio last got them, kept in that worktree's `.git` directory and never in your files. With those two:
+
+- `wormhole status` says what Studio holds and which files changed since.
+- `wormhole pull` says when it switched Studio to another branch or worktree.
+- `wormhole push` refuses, writing nothing, when Studio holds another worktree's content, or when a file it would overwrite or delete changed since Studio last got it (for example after a `git checkout` without a pull). `--force` overrides both.
+- `wormhole exec` warns when Studio isn't running the current directory's code.
+
 Scripts travel as plain source. Everything else (Parts, Models, GUIs, ...) travels as `.rbxm` made by Studio's own [`SerializationService`](https://create.roblox.com/docs/reference/engine/classes/SerializationService), so any instance Studio can save, Wormhole can save.
 
 ## Install
@@ -130,6 +141,7 @@ Writes Studio's version of the targets to disk. Targets can be instance paths or
 - Pushing an instance that was deleted in Studio deletes its files.
 - Script `Disabled`, a `RunContext` the file suffix can't express, attributes and tags are written to `.meta.json`, keeping any other keys already there.
 - Pushing something the project doesn't map is an error that says which project entry is missing.
+- Push refuses, writing nothing, when Studio holds another worktree's content, or when a file it would overwrite or delete changed on disk since Studio last got it, so Studio's copy is older. Push a narrower target, `pull` first, or pass `--force` if Studio's version should win.
 - `--dry-run` lists the file changes without writing.
 
 ### `wormhole exec <CODE | FILE | ->`
@@ -209,6 +221,8 @@ Wormhole doesn't need the Studio MCP server, but they work together: anything ch
 ## Troubleshooting
 
 - **"no Roblox Studio session answered"**: Studio isn't open, the place is play-testing (only Edit mode answers), the plugin isn't installed (`wormhole plugin install`, then restart Studio), or Studio's HTTP permission prompt for Wormhole was denied. Re-allow it under *Plugins → Manage Plugins → Wormhole*. The Output window shows a `[Wormhole]` warning when requests fail for any reason other than "nothing is listening".
+- **"refusing to push: ... changed since Studio last got them"**: the listed files changed after Studio got them (a `git checkout`, `git pull`, or an edit that wasn't pulled), so Studio's copies are older. Push a narrower target to save only what you changed in Studio, `wormhole pull` if the files are right, or `--force` if Studio should win.
+- **"Studio holds ..., not this project"**: Studio was last pulled from another worktree. `wormhole pull` here switches it over.
 - **"port 34880 is used by another program"**: something else holds the port. Free it, or change `DEFAULT_PORT` in `src/protocol.rs` and rebuild (the plugin is built with the same port).
 - **"the Studio plugin speaks protocol ..."**: the plugin and CLI versions don't match. The CLI installs the matching plugin; restart Studio.
 - **WSL**: the CLI finds the Windows plugins folder automatically. If Studio can't reach the CLI, enable WSL mirrored networking or run with `--bind 0.0.0.0`.
