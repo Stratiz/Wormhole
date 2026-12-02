@@ -6,7 +6,7 @@ description = "On-demand, agent-friendly sync between Rojo-style projects and Ro
 license = "MIT"
 repository = "https://github.com/stratiz/wormhole"
 build = "build.rs"
-include = ["src/**/*", "plugin/**/*", "build.rs", "Cargo.toml", "README.md", "LICENSE"]
+include = ["src/**/*", "plugin/**/*", "build.rs", "Cargo.toml", "README.md", "AGENTS.md", "LICENSE"]
 
 [dependencies]
 anyhow = "1.0.105"

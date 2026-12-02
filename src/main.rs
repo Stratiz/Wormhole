@@ -32,7 +32,13 @@ use crate::writer::Writer;
 /// Nothing runs in the background: each command waits for the Wormhole Studio
 /// plugin to check in, does its job and exits.
 #[derive(Parser)]
-#[command(name = "wormhole", version, about, long_about = None)]
+#[command(
+    name = "wormhole",
+    version,
+    about,
+    long_about = None,
+    after_help = "AI agents: run `wormhole agents` for a guide to using Wormhole well."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -113,6 +119,8 @@ enum Command {
         #[arg(long)]
         include_non_scripts: bool,
     },
+    /// Print the guide for AI agents: workflows, safety checks and errors.
+    Agents,
     /// Manage the Studio plugin.
     Plugin {
         #[command(subcommand)]
@@ -166,6 +174,9 @@ struct StudioArgs {
     json: bool,
 }
 
+/// The guide for agents using Wormhole, printed by `wormhole agents`.
+const AGENTS_GUIDE: &str = include_str!("../AGENTS.md");
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -210,6 +221,10 @@ fn run(cli: Cli) -> Result<bool> {
             output,
             include_non_scripts,
         } => sourcemap(&project, output, include_non_scripts),
+        Command::Agents => {
+            print!("{AGENTS_GUIDE}");
+            Ok(true)
+        }
         Command::Plugin { command } => match command {
             PluginCommand::Install { dir } => {
                 let file = plugin::install(dir.as_deref())?;
@@ -812,5 +827,24 @@ fn print_list(lines: impl Iterator<Item = String>) {
             "  ... and {} more (use --json for the full list)",
             lines.len() - LIMIT
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn agents_guide_mentions_every_command() {
+        for command in super::Cli::command().get_subcommands() {
+            let name = command.get_name();
+            if name == "help" {
+                continue;
+            }
+            assert!(
+                super::AGENTS_GUIDE.contains(&format!("wormhole {name}")),
+                "AGENTS.md never mentions `wormhole {name}`"
+            );
+        }
     }
 }

@@ -13,6 +13,7 @@ Wormhole is a Rust CLI plus a Luau Studio plugin that sync a Rojo-style project 
 - `src/models.rs`: rbxm/rbxmx conversion and content comparison.
 - `build.rs`: packs `plugin/src` into `Wormhole.rbxm` (embedded in the binary). `init.server.luau` becomes the plugin Script; other files become ModuleScripts; a `Config` module carries version, protocol and port.
 - `plugin/src`: the Studio plugin. `Pull.luau` applies trees, `Push.luau` exports them, `Exec.luau` runs code for `wormhole exec` (output comes from LogService), `Values.luau` converts Rojo JSON values, `Services.luau` is the only place engine services are fetched (tests swap it).
+- `AGENTS.md`: the guide for agents *using* Wormhole in game repos. It is compiled into the binary and printed by `wormhole agents`, so update it whenever commands, flags, messages or behavior change; a unit test checks it mentions every subcommand.
 - `install.luau`: the Lune installer (`lune run install`). Must keep working on Lune 0.8 (`process.spawn`) and newer (`process.exec`).
 
 ## Tests

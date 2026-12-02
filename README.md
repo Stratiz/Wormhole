@@ -62,6 +62,50 @@ wormhole = "stratiz/wormhole@0.1.0"
 
 then run `wormhole plugin install` once. Run `lune run install` (or `wormhole plugin install`) again after updating; the plugin version must match the CLI.
 
+## Adding Wormhole to a project
+
+Install Wormhole once per machine (above). Then, in each game repo:
+
+1. **Check the project file.** Wormhole reads the repo's `default.project.json`. An existing Rojo project works as is, as long as its tree starts with `"$className": "DataModel"`; Rojo-only fields like `servePort` are ignored. If the repo has no project file yet, a minimal one looks like this:
+
+   ```json
+   {
+     "name": "MyGame",
+     "tree": {
+       "$className": "DataModel",
+       "ReplicatedStorage": { "Shared": { "$path": "src/shared" } },
+       "ServerScriptService": { "Server": { "$path": "src/server" } },
+       "StarterPlayer": {
+         "StarterPlayerScripts": { "Client": { "$path": "src/client" } }
+       }
+     }
+   }
+   ```
+
+   Run `wormhole map` to confirm it maps the folders you expect.
+
+2. **Connect.** Open the place in Studio and run `wormhole status` from the repo.
+
+3. **Do the first sync carefully.** If the place and the repo may have drifted apart, look before overwriting either side. `wormhole push --all --dry-run` lists what's in Studio but not in the files, and `wormhole pull --dry-run` lists what a pull would change in Studio. Push anything from Studio worth keeping, then `wormhole pull`, and commit.
+
+4. **Tell your agents.** Add this to the repo's `CLAUDE.md` (Claude Code) or `AGENTS.md` (other agents):
+
+   ```md
+   ## Roblox Studio sync
+
+   This project syncs with Roblox Studio through Wormhole (the `wormhole` CLI). Before syncing, testing in Studio or saving changes made in Studio, run `wormhole agents` and follow that guide. In short: edit files, then `wormhole pull`; after changing anything in Studio, `wormhole push <instance path>` and review `git diff`.
+   ```
+
+   `wormhole agents` prints [AGENTS.md](AGENTS.md), the full guide, from whichever Wormhole version is installed, so the repo never holds an outdated copy.
+
+5. **Optional: pin the place.** Add `"servePlaceIds": [1234567890]` (the published place's id) to the project file, and commands will only talk to that place even when several Studio windows are open. Unpublished places have no id, so leave this out if you work in local files.
+
+6. **Optional: pin the version.** Once release binaries exist, add `wormhole = "stratiz/wormhole@<version>"` to the repo's `aftman.toml` or `rokit.toml`.
+
+That's all. Wormhole adds no config files, and branches and worktrees need no setup.
+
+**Coming from Rojo:** stop running `rojo serve` and disconnect the Rojo plugin; it can stay installed, and Rojo stays useful for `rojo build`. For luau-lsp, `wormhole sourcemap -o sourcemap.json` writes the same sourcemap format. It has no watch mode, so rerun it after adding or moving files, or keep using `rojo sourcemap --watch`.
+
 ## Commands
 
 All commands find the nearest `default.project.json` above the current directory, or take `--project <file or dir>`.
@@ -110,6 +154,7 @@ wormhole exec scripts/check-assets.luau
 | `wormhole status` | Checks that Studio and the plugin answer; prints the place and versions. |
 | `wormhole map [PATH...]` | Shows which files back which instances. No Studio needed. |
 | `wormhole sourcemap [-o sourcemap.json]` | Writes a Rojo-compatible sourcemap for luau-lsp. |
+| `wormhole agents` | Prints the guide for AI agents ([AGENTS.md](AGENTS.md)). |
 | `wormhole plugin install [--dir DIR]` | Installs the matching plugin into Studio's plugins folder. |
 | `wormhole plugin build -o FILE` | Writes the plugin model to a file. |
 
@@ -151,11 +196,12 @@ Push only saves what the file format can express. A Folder's or script's other p
 
 ## Using it with agents
 
-Add [`AGENT_GUIDE.md`](AGENT_GUIDE.md) to your game repo's `CLAUDE.md` / `AGENTS.md`. The short version:
+[AGENTS.md](AGENTS.md) is the guide for AI agents. It covers which command to use when, how to check before overwriting either side, what each error means, and how several agents share one Studio. The CLI prints it with `wormhole agents`, and `wormhole --help` points agents there, so an agent told to "use wormhole" can find it. To set Wormhole up in a repo, follow [Adding Wormhole to a project](#adding-wormhole-to-a-project), or ask an agent to do it; the guide includes those steps.
+
+In short:
 
 1. Edit files in the repo, then `wormhole pull` to see them in Studio. After switching branches or worktrees, `wormhole pull` again. No ports, no reconnecting.
-2. Edited something in Studio (for example through the Studio MCP server)? `wormhole push <instance path>` writes it back, then review it with `git diff`.
-
+2. Edited something in Studio (for example through the Studio MCP server)? `wormhole push <instance path>` writes it back; then review it with `git diff`.
 3. Need to check something in Studio or run tests there? `wormhole exec` runs Luau and returns its output and a pass/fail exit code.
 
 Wormhole doesn't need the Studio MCP server, but they work together: anything changed in Studio through MCP can be saved to the repo with `wormhole push`.
