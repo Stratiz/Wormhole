@@ -57,47 +57,53 @@ enum Incoming {
 pub fn run(
     options: &BridgeOptions,
     kind: &str,
-    mut payload: Map<String, Value>,
+    payload: Map<String, Value>,
     before_dispatch: &mut dyn FnMut(&SessionInfo) -> Result<()>,
     on_result: &mut dyn FnMut(&SessionInfo, &Value) -> Value,
 ) -> Result<Outcome> {
+    let mut connection = connect(options)?;
+    before_dispatch(&connection.session)?;
+    let result = connection.send(kind, payload, on_result)?;
+    Ok(Outcome {
+        session: connection.session.clone(),
+        result,
+    })
+}
+
+/// A Studio session that is waiting for commands. Several commands can be
+/// sent in a row: the plugin polls again as soon as it reports a result.
+pub struct Connection<'a> {
+    options: &'a BridgeOptions,
+    server: Server,
+    pub session: SessionInfo,
+    /// The session's latest poll, held until there is a command for it.
+    waiting: Option<Request>,
+}
+
+impl Drop for Connection<'_> {
+    fn drop(&mut self) {
+        if let Some(request) = self.waiting.take() {
+            respond_json(request, 200, r#"{"command":null}"#);
+        }
+    }
+}
+
+/// Binds the port and waits until a Studio session to talk to is chosen.
+pub fn connect(options: &BridgeOptions) -> Result<Connection<'_>> {
     let server = bind(options)?;
-
-    let id = random_id();
-    payload.insert("id".into(), Value::String(id.clone()));
-    payload.insert("kind".into(), Value::String(kind.into()));
-    let command_body = serde_json::to_string(&json!({ "command": Value::Object(payload) }))?;
-
     let started = Instant::now();
     let sticky = options.sticky_key.as_deref().and_then(load_sticky);
     let mut seen: Vec<SessionInfo> = Vec::new();
     let mut first_poll: Option<Instant> = None;
     let mut held: Vec<(Request, SessionInfo, Instant)> = Vec::new();
-    let mut chosen: Option<(SessionInfo, Instant)> = None;
     let mut announced_wait = false;
 
     loop {
-        // Timeouts.
-        match &chosen {
-            None if started.elapsed() > options.connect_timeout => {
-                release(&mut held);
-                return Err(no_session_error(options, &seen));
-            }
-            Some((session, dispatched)) if dispatched.elapsed() > options.result_timeout => {
-                bail!(
-                    "Studio {} took the command but did not report back within {}s \
-                     (the plugin may have been reloaded or Studio is busy); try again or raise --timeout",
-                    session.describe(),
-                    options.result_timeout.as_secs()
-                );
-            }
-            _ => {}
+        if started.elapsed() > options.connect_timeout {
+            release(&mut held);
+            return Err(no_session_error(options, &seen));
         }
-        if chosen.is_none()
-            && !announced_wait
-            && !options.quiet
-            && started.elapsed() > Duration::from_secs(2)
-        {
+        if !announced_wait && !options.quiet && started.elapsed() > Duration::from_secs(2) {
             println!(
                 "Waiting for Roblox Studio on {}:{} (is Studio open with the Wormhole plugin?)...",
                 options.bind, options.port
@@ -112,34 +118,10 @@ pub fn run(
                         seen.push(session.clone());
                     }
                     first_poll.get_or_insert_with(Instant::now);
-                    match &chosen {
-                        // The chosen session polled again before answering: it lost the
-                        // command (e.g. the plugin reloaded). Commands are idempotent, resend.
-                        Some((target, _)) if target.session_id == session.session_id => {
-                            respond_json(request, 200, &command_body);
-                        }
-                        Some(_) => respond_json(request, 200, r#"{"command":null}"#),
-                        None => held.push((request, session, Instant::now())),
-                    }
+                    held.push((request, session, Instant::now()));
                 }
-                Some(Incoming::Result(request, body)) => {
-                    let matches = body.get("id").and_then(Value::as_str) == Some(id.as_str());
-                    match (&chosen, matches) {
-                        (Some((session, _)), true) => {
-                            let reply = on_result(session, &body);
-                            respond_json(request, 200, &reply.to_string());
-                            release(&mut held);
-                            let session = session.clone();
-                            if let Some(key) = &options.sticky_key {
-                                save_sticky(key, &session.session_id);
-                            }
-                            return Ok(Outcome {
-                                session,
-                                result: body,
-                            });
-                        }
-                        _ => respond_json(request, 409, r#"{"error":"unknown command id"}"#),
-                    }
+                Some(Incoming::Result(request, _)) => {
+                    respond_json(request, 409, r#"{"error":"unknown command id"}"#);
                 }
                 None => {}
             },
@@ -147,40 +129,131 @@ pub fn run(
             Err(error) => return Err(error).context("the local HTTP server failed"),
         }
 
-        if chosen.is_none() {
-            if let Some(index) = pick(options, sticky.as_deref(), &seen, &held, first_poll) {
-                let (request, session, _) = held.remove(index);
-                let accepted = check_protocol(&session).and_then(|()| before_dispatch(&session));
-                if let Err(error) = accepted {
-                    respond_json(request, 200, r#"{"command":null}"#);
-                    release(&mut held);
-                    return Err(error);
-                }
-                respond_json(request, 200, &command_body);
-                if !options.quiet && session.plugin_version != env!("CARGO_PKG_VERSION") {
-                    println!(
-                        "note: the Studio plugin is v{} and this CLI is v{}; run `wormhole plugin install` and restart Studio to update it",
-                        session.plugin_version,
-                        env!("CARGO_PKG_VERSION")
-                    );
-                }
-                chosen = Some((session, Instant::now()));
-                release(&mut held);
-            } else if let Some(error) = ambiguity(options, &seen, first_poll) {
-                release(&mut held);
+        if let Some(index) = pick(options, sticky.as_deref(), &seen, &held, first_poll) {
+            let (request, session, _) = held.remove(index);
+            release(&mut held);
+            if let Err(error) = check_protocol(&session) {
+                respond_json(request, 200, r#"{"command":null}"#);
                 return Err(error);
             }
+            if !options.quiet && session.plugin_version != env!("CARGO_PKG_VERSION") {
+                println!(
+                    "note: the Studio plugin is v{} and this CLI is v{}; run `wormhole plugin install` and restart Studio to update it",
+                    session.plugin_version,
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
+            if let Some(key) = &options.sticky_key {
+                save_sticky(key, &session.session_id);
+            }
+            return Ok(Connection {
+                options,
+                server,
+                session,
+                waiting: Some(request),
+            });
+        }
+        if let Some(error) = ambiguity(options, &seen, first_poll) {
+            release(&mut held);
+            return Err(error);
         }
 
         // Don't hold other sessions' polls for long; they will poll again.
         let now = Instant::now();
         let mut index = 0;
         while index < held.len() {
-            if chosen.is_some() || now.duration_since(held[index].2) > Duration::from_secs(3) {
+            if now.duration_since(held[index].2) > Duration::from_secs(3) {
                 let (request, _, _) = held.remove(index);
                 respond_json(request, 200, r#"{"command":null}"#);
             } else {
                 index += 1;
+            }
+        }
+    }
+}
+
+impl Connection<'_> {
+    /// Waits for the session's next poll; other sessions are told there's nothing to do.
+    fn next_poll(&mut self) -> Result<Request> {
+        if let Some(request) = self.waiting.take() {
+            return Ok(request);
+        }
+        let started = Instant::now();
+        loop {
+            if started.elapsed() > self.options.connect_timeout {
+                bail!(
+                    "Studio {} stopped answering (was it closed, or the plugin reloaded?)",
+                    self.session.describe()
+                );
+            }
+            match self.server.recv_timeout(Duration::from_millis(25)) {
+                Ok(Some(request)) => match accept(request) {
+                    Some(Incoming::Poll(request, session)) => {
+                        if session.session_id == self.session.session_id {
+                            return Ok(request);
+                        }
+                        respond_json(request, 200, r#"{"command":null}"#);
+                    }
+                    Some(Incoming::Result(request, _)) => {
+                        respond_json(request, 409, r#"{"error":"unknown command id"}"#);
+                    }
+                    None => {}
+                },
+                Ok(None) => {}
+                Err(error) => return Err(error).context("the local HTTP server failed"),
+            }
+        }
+    }
+
+    /// Sends a command and waits for its result. `on_result` runs before the
+    /// plugin is answered; its return value is sent back as the reply.
+    pub fn send(
+        &mut self,
+        kind: &str,
+        mut payload: Map<String, Value>,
+        on_result: &mut dyn FnMut(&SessionInfo, &Value) -> Value,
+    ) -> Result<Value> {
+        let id = random_id();
+        payload.insert("id".into(), Value::String(id.clone()));
+        payload.insert("kind".into(), Value::String(kind.into()));
+        let command_body = serde_json::to_string(&json!({ "command": Value::Object(payload) }))?;
+
+        let request = self.next_poll()?;
+        respond_json(request, 200, &command_body);
+        let dispatched = Instant::now();
+
+        loop {
+            if dispatched.elapsed() > self.options.result_timeout {
+                bail!(
+                    "Studio {} took the command but did not report back within {}s \
+                     (the plugin may have been reloaded or Studio is busy); try again or raise --timeout",
+                    self.session.describe(),
+                    self.options.result_timeout.as_secs()
+                );
+            }
+            match self.server.recv_timeout(Duration::from_millis(25)) {
+                Ok(Some(request)) => match accept(request) {
+                    Some(Incoming::Poll(request, session)) => {
+                        if session.session_id == self.session.session_id {
+                            // It polled again before answering, so it lost the command
+                            // (e.g. the plugin reloaded). Commands are idempotent: resend.
+                            respond_json(request, 200, &command_body);
+                        } else {
+                            respond_json(request, 200, r#"{"command":null}"#);
+                        }
+                    }
+                    Some(Incoming::Result(request, body)) => {
+                        if body.get("id").and_then(Value::as_str) == Some(id.as_str()) {
+                            let reply = on_result(&self.session, &body);
+                            respond_json(request, 200, &reply.to_string());
+                            return Ok(body);
+                        }
+                        respond_json(request, 409, r#"{"error":"unknown command id"}"#);
+                    }
+                    None => {}
+                },
+                Ok(None) => {}
+                Err(error) => return Err(error).context("the local HTTP server failed"),
             }
         }
     }

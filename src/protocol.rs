@@ -327,7 +327,10 @@ mod tests {
             place_id: 97072236148332,
             ..SessionInfo::default()
         };
-        assert_eq!(session.describe(), "placeId 97072236148332 (session abcdef12)");
+        assert_eq!(
+            session.describe(),
+            "placeId 97072236148332 (session abcdef12)"
+        );
         session.place_name = "CW - Stratiz".into();
         assert_eq!(
             session.describe(),
@@ -335,7 +338,10 @@ mod tests {
         );
         session.place_id = 0;
         session.place_name.clear();
-        assert_eq!(session.describe(), "an unpublished place (session abcdef12)");
+        assert_eq!(
+            session.describe(),
+            "an unpublished place (session abcdef12)"
+        );
     }
 
     #[test]

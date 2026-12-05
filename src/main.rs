@@ -1,8 +1,10 @@
 mod baseline;
 mod bridge;
 mod git;
+mod guard;
 mod luau_literal;
 mod models;
+mod overrides;
 mod plugin;
 mod project;
 mod protocol;
@@ -61,6 +63,9 @@ enum Command {
         /// Report what would change without changing Studio.
         #[arg(long)]
         dry_run: bool,
+        /// Pull even if Studio holds changes that were never pushed; they are lost.
+        #[arg(long)]
+        discard: bool,
         #[command(flatten)]
         studio: StudioArgs,
     },
@@ -129,6 +134,16 @@ enum Command {
         /// Include instances that are not scripts and contain no scripts.
         #[arg(long)]
         include_non_scripts: bool,
+    },
+    /// Keep a local, uncommitted version of a file for Studio.
+    ///
+    /// Copies FILE to .wormhole/overrides/ (git-ignored). Edit the copy: pull
+    /// sends it to Studio instead of FILE, and push never writes it back.
+    /// Delete the copy to stop overriding.
+    Override {
+        file: PathBuf,
+        #[command(flatten)]
+        project: ProjectArgs,
     },
     /// Print the guide for AI agents: workflows, safety checks and errors.
     Agents,
@@ -207,8 +222,9 @@ fn run(cli: Cli) -> Result<bool> {
             targets,
             project,
             dry_run,
+            discard,
             studio,
-        } => pull(&targets, &project, dry_run, &studio),
+        } => pull(&targets, &project, dry_run, discard, &studio),
         Command::Push {
             targets,
             all,
@@ -234,6 +250,24 @@ fn run(cli: Cli) -> Result<bool> {
             output,
             include_non_scripts,
         } => sourcemap(&project, output, include_non_scripts),
+        Command::Override { file, project } => {
+            let loaded = load(&project)?;
+            let absolute = resolve::normalize(&std::path::absolute(&file)?);
+            if loaded.root.find_by_file(&absolute).is_none() {
+                bail!(
+                    "{} isn't mapped to an instance by {}, so there is nothing to override",
+                    file.display(),
+                    snapshot::file_name(&loaded.project.file)
+                );
+            }
+            let copy = overrides::create(&loaded.project, &absolute)?;
+            println!(
+                "Override ready: {}\nEdit it; `wormhole pull` sends it to Studio instead of {}, and push never writes it back. It is git-ignored. Delete it to stop overriding.",
+                overrides::rel(&loaded.project, &copy),
+                overrides::rel(&loaded.project, &absolute)
+            );
+            Ok(true)
+        }
         Command::Agents => {
             print!("{AGENTS_GUIDE}");
             Ok(true)
@@ -272,17 +306,33 @@ struct Loaded {
     project: Project,
     root: Snap,
     warnings: Vec<String>,
+    /// Local overrides in `.wormhole/overrides`, real file -> override.
+    overrides: overrides::OverrideMap,
+    /// Files whose override the snapshot used, relative to the project.
+    applied_overrides: Vec<String>,
 }
 
 fn load(args: &ProjectArgs) -> Result<Loaded> {
-    let file = Project::locate(args.project.as_deref())?;
-    let project = Project::load(&file)?;
-    let mut builder = Builder::default();
+    load_file(&Project::locate(args.project.as_deref())?)
+}
+
+fn load_file(file: &Path) -> Result<Loaded> {
+    let project = Project::load(file)?;
+    let overrides = overrides::load(&project)?;
+    let mut builder = Builder::with_overrides(overrides.clone());
     let root = builder.build(&project)?;
+    let mut applied_overrides: Vec<String> = builder
+        .applied
+        .iter()
+        .map(|path| overrides::rel(&project, path))
+        .collect();
+    applied_overrides.sort();
     Ok(Loaded {
         project,
         root,
         warnings: builder.warnings,
+        overrides,
+        applied_overrides,
     })
 }
 
@@ -322,6 +372,7 @@ fn pull(
     targets: &[String],
     project_args: &ProjectArgs,
     dry_run: bool,
+    discard: bool,
     studio: &StudioArgs,
 ) -> Result<bool> {
     let loaded = load(project_args)?;
@@ -330,6 +381,8 @@ fn pull(
         project,
         root,
         warnings,
+        applied_overrides,
+        ..
     } = &loaded;
 
     let whole = |out: &mut Vec<PullTarget>| {
@@ -342,6 +395,7 @@ fn pull(
     };
     let mut pull_targets = Vec::new();
     let mut pulled: Vec<&Snap> = Vec::new();
+    let mut pulled_paths: Vec<Vec<String>> = Vec::new();
     let mut full = targets.is_empty();
     if targets.is_empty() {
         whole(&mut pull_targets);
@@ -354,6 +408,7 @@ fn pull(
         } else {
             let snap = root.find(&path).expect("resolved targets exist");
             pulled.push(snap);
+            pulled_paths.push(path.clone());
             pull_targets.push(PullTarget {
                 path,
                 node: snap.to_wire(&project.dir),
@@ -372,17 +427,37 @@ fn pull(
     );
 
     let started = Instant::now();
-    let mut previous: Option<SyncSource> = None;
-    let Outcome { session, result } = bridge::run(
-        &bridge_options(studio, Some(project)),
-        "pull",
-        payload,
-        &mut |session| {
-            previous = session.last_sync.clone();
-            Ok(())
-        },
-        &mut |_, _| json!({ "ok": true }),
-    )?;
+    let options = bridge_options(studio, Some(project));
+    let mut connection = bridge::connect(&options)?;
+    let previous: Option<SyncSource> = connection.session.last_sync.clone();
+
+    // Before replacing anything, make sure Studio holds nothing that was never
+    // pushed. With --discard, reload every model so Studio's edits really go.
+    let mut guard_note = None;
+    let mut studio_edits = Vec::new();
+    if discard {
+        payload.insert("reloadModels".into(), Value::Bool(true));
+    } else {
+        let guard = guard::check(
+            &mut connection,
+            project,
+            root,
+            &loaded.overrides,
+            &git,
+            previous.as_ref(),
+            if full { None } else { Some(&pulled_paths) },
+        )?;
+        if !guard.edits.is_empty() && !dry_run {
+            return Err(guard::refusal(&guard));
+        }
+        payload.insert("reload".into(), json!(guard.changed_models));
+        guard_note = guard.note;
+        studio_edits = guard.edits;
+    }
+
+    let result = connection.send("pull", payload, &mut |_, _| json!({ "ok": true }))?;
+    let session = connection.session.clone();
+    drop(connection);
     let result: PullResult =
         serde_json::from_value(result).context("the plugin sent an unexpected pull result")?;
 
@@ -410,7 +485,10 @@ fn pull(
             serde_json::to_string_pretty(&json!({
                 "session": session,
                 "result": result,
+                "localOverrides": applied_overrides,
                 "previousSync": previous,
+                "unpushedStudioChanges": studio_edits,
+                "guardNote": guard_note,
                 "projectWarnings": warnings,
             }))?
         );
@@ -456,11 +534,38 @@ fn pull(
     if let Some(message) = switched {
         println!("  {message}");
     }
+    let pulled_overrides: Vec<&String> = applied_overrides
+        .iter()
+        .filter(|file| full || pulled.iter().any(|snap| snap_has_file(project, snap, file)))
+        .collect();
+    if !pulled_overrides.is_empty() {
+        let list: Vec<&str> = pulled_overrides.iter().map(|f| f.as_str()).collect();
+        println!(
+            "  local overrides sent instead of the files: {}",
+            list.join(", ")
+        );
+    }
+    if !studio_edits.is_empty() {
+        println!(
+            "warning: a real pull would refuse: Studio has {} change(s) that were never pushed:",
+            studio_edits.len()
+        );
+        for edit in &studio_edits {
+            println!("  {edit}");
+        }
+    }
+    if let Some(note) = guard_note {
+        println!("  note: {note}");
+    }
     if !result.inaccessible.is_empty() {
         println!(
             "  note: skipped {} propert{} plugins can't set (rojo build applies them): {}",
             result.inaccessible.len(),
-            if result.inaccessible.len() == 1 { "y" } else { "ies" },
+            if result.inaccessible.len() == 1 {
+                "y"
+            } else {
+                "ies"
+            },
             result.inaccessible.join(", ")
         );
     }
@@ -485,6 +590,8 @@ fn push(
         project,
         root,
         warnings,
+        overrides,
+        ..
     } = &loaded;
 
     let mut notes = Vec::new();
@@ -529,7 +636,7 @@ fn push(
     let started = Instant::now();
     let git = git::info(&project.dir);
     let mut baseline = Baseline::load(project, &git);
-    let mut writer = Writer::new(project, root, dry_run);
+    let mut writer = Writer::new(project, root, dry_run).with_overrides(overrides);
     let mut conflicts = Vec::new();
     let mut unmapped: (Vec<String>, u64) = (Vec::new(), 0);
     let mut failure: Option<anyhow::Error> = None;
@@ -563,29 +670,13 @@ fn push(
                 ));
                 return json!({ "ok": false });
             }
-            let apply = |writer: &mut Writer| {
-                for target in &result.targets {
-                    match (&target.node, &target.error) {
-                        (_, Some(error)) => writer
-                            .report
-                            .errors
-                            .push(format!("{}: {error}", display_path(&target.path))),
-                        (Some(node), None) => writer.push(root, &target.path, node),
-                        (None, None) if target.parent_exists => writer.delete(root, &target.path),
-                        (None, None) => writer.report.errors.push(format!(
-                            "{}: neither it nor its parent exists in Studio (pull first?)",
-                            display_path(&target.path)
-                        )),
-                    }
-                }
-                writer
-                    .report
-                    .warnings
-                    .extend(result.warnings.iter().cloned());
-            };
+            let apply = |writer: &mut Writer| apply_export(writer, root, &result);
 
-            unmapped = (result.unmapped_scripts.clone(), result.unmapped_script_count);
-            let mut preview = Writer::new(project, root, true);
+            unmapped = (
+                result.unmapped_scripts.clone(),
+                result.unmapped_script_count,
+            );
+            let mut preview = Writer::new(project, root, true).with_overrides(overrides);
             apply(&mut preview);
             conflicts = baseline.conflicts(project, &preview.report);
             if dry_run {
@@ -677,6 +768,13 @@ fn push(
         report.unchanged
     );
     print_read_only(&report.read_only, verbose);
+    if !report.overridden.is_empty() {
+        println!(
+            "  {} file(s) with a local override left alone: {}",
+            report.overridden.len(),
+            report.overridden.join(", ")
+        );
+    }
     if dry_run {
         print_unmapped(&unmapped.0, unmapped.1);
     }
@@ -700,6 +798,38 @@ fn push(
     Ok(ok)
 }
 
+/// Whether `file` (relative to the project) defines an instance in `snap`'s subtree.
+fn snap_has_file(project: &Project, snap: &Snap, file: &str) -> bool {
+    let target = project.dir.join(file);
+    let mut found = false;
+    snap.walk(&mut Vec::new(), &mut |_, snap| {
+        found = found || snap.backing.all_paths().iter().any(|path| *path == target);
+    });
+    found
+}
+
+/// Hands what Studio exported to a writer (which may be a dry run).
+fn apply_export(writer: &mut Writer, root: &Snap, result: &PushResult) {
+    for target in &result.targets {
+        match (&target.node, &target.error) {
+            (_, Some(error)) => writer
+                .report
+                .errors
+                .push(format!("{}: {error}", display_path(&target.path))),
+            (Some(node), None) => writer.push(root, &target.path, node),
+            (None, None) if target.parent_exists => writer.delete(root, &target.path),
+            (None, None) => writer.report.errors.push(format!(
+                "{}: neither it nor its parent exists in Studio (pull first?)",
+                display_path(&target.path)
+            )),
+        }
+    }
+    writer
+        .report
+        .warnings
+        .extend(result.warnings.iter().cloned());
+}
+
 /// Instance paths of the top-most project nodes backed by files.
 fn mapped_roots(root: &Snap) -> Vec<Vec<String>> {
     let mut roots = Vec::new();
@@ -714,7 +844,11 @@ fn print_unmapped(scripts: &[String], count: u64) {
         return;
     }
     let more = count.saturating_sub(scripts.len() as u64);
-    let more = if more > 0 { format!(", and {more} more") } else { String::new() };
+    let more = if more > 0 {
+        format!(", and {more} more")
+    } else {
+        String::new()
+    };
     println!(
         "  {count} script(s) outside the mapped folders (push and pull ignore them): {}{more}",
         scripts.join(", ")
@@ -724,7 +858,11 @@ fn print_unmapped(scripts: &[String], count: u64) {
 /// Summarizes instances push left alone because their files are read-only.
 fn print_read_only(skipped: &[writer::ReadOnlySkip], verbose: bool) {
     let (matching, unchecked): (Vec<_>, Vec<_>) = skipped.iter().partition(|s| s.matches);
-    let hint = if verbose { "" } else { " (--verbose lists them)" };
+    let hint = if verbose {
+        ""
+    } else {
+        " (--verbose lists them)"
+    };
     if !matching.is_empty() {
         println!(
             "  {} data module(s) (.json/.toml) match their files and were left alone{hint}",
@@ -903,6 +1041,7 @@ fn status(project_args: &ProjectArgs, studio: &StudioArgs) -> Result<bool> {
                 "drift": drift,
                 "unmappedScripts": result.unmapped_scripts,
                 "unmappedScriptCount": result.unmapped_script_count,
+                "localOverrides": here.as_ref().map(|(loaded, _, _)| &loaded.applied_overrides),
             }))?
         );
         return Ok(true);
@@ -961,6 +1100,12 @@ fn status(project_args: &ProjectArgs, studio: &StudioArgs) -> Result<bool> {
         }
     }
     print_unmapped(&result.unmapped_scripts, result.unmapped_script_count);
+    if !loaded.applied_overrides.is_empty() {
+        println!(
+            "  local overrides (pulled instead of the files, never pushed): {}",
+            loaded.applied_overrides.join(", ")
+        );
+    }
     Ok(true)
 }
 
@@ -969,6 +1114,7 @@ fn map(targets: &[String], project_args: &ProjectArgs, as_json: bool) -> Result<
         project,
         root,
         warnings,
+        ..
     } = load(project_args)?;
     for warning in &warnings {
         eprintln!("warning: {warning}");
@@ -1032,6 +1178,7 @@ fn sourcemap(
         project,
         root,
         warnings,
+        ..
     } = load(project_args)?;
     for warning in &warnings {
         eprintln!("warning: {warning}");

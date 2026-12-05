@@ -361,10 +361,34 @@ pub fn tags_from_value(value: &Value) -> Option<Vec<String>> {
 #[derive(Default)]
 pub struct Builder {
     pub warnings: Vec<String>,
+    /// Local overrides: real file -> file whose content is used instead.
+    pub overrides: crate::overrides::OverrideMap,
+    /// Real files whose override was used.
+    pub applied: Vec<PathBuf>,
     project_stack: Vec<PathBuf>,
 }
 
 impl Builder {
+    pub fn with_overrides(overrides: crate::overrides::OverrideMap) -> Builder {
+        Builder {
+            overrides,
+            ..Builder::default()
+        }
+    }
+
+    /// The file to read for `file`: its local override, if there is one.
+    fn content_path(&mut self, file: &Path) -> PathBuf {
+        match self.overrides.get(file) {
+            Some(override_file) => {
+                if !self.applied.iter().any(|applied| applied == file) {
+                    self.applied.push(file.to_path_buf());
+                }
+                override_file.clone()
+            }
+            None => file.to_path_buf(),
+        }
+    }
+
     pub fn build(&mut self, project: &Project) -> Result<Snap> {
         self.project_stack.push(project.file.clone());
         let result = self.project_node(project, &project.name, &project.tree, None);
@@ -510,6 +534,8 @@ impl Builder {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
             .with_context(|| format!("reading directory {}", dir.display()))?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            // Wormhole's own local state is never part of the game.
+            .filter(|path| file_name(path) != crate::overrides::DIR)
             .collect();
         entries.sort();
 
@@ -563,7 +589,8 @@ impl Builder {
                         meta: meta_path,
                     },
                 );
-                snap.source = Some(read_source(init_file)?);
+                let content = self.content_path(init_file);
+                snap.source = Some(read_source(&content)?);
                 if let Some(run_context) = run_context {
                     snap.properties
                         .insert("RunContext".into(), Value::String(run_context.into()));
@@ -663,7 +690,7 @@ impl Builder {
 
         if let Some(stem) = full_name.strip_suffix(".model.json") {
             let name = name.unwrap_or(stem);
-            let text = std::fs::read_to_string(file)
+            let text = std::fs::read_to_string(self.content_path(file))
                 .with_context(|| format!("reading {}", file.display()))?;
             let value: Value = serde_json::from_str(&text)
                 .with_context(|| format!("{} is not valid JSON", file.display()))?;
@@ -685,7 +712,8 @@ impl Builder {
                     meta: meta.as_ref().map(|_| meta_path),
                 },
             );
-            snap.source = Some(read_source(file)?);
+            let content = self.content_path(file);
+            snap.source = Some(read_source(&content)?);
             if let Some(run_context) = run_context {
                 snap.properties
                     .insert("RunContext".into(), Value::String(run_context.into()));
@@ -702,8 +730,8 @@ impl Builder {
         let name = name.unwrap_or(stem);
         match extension {
             "rbxm" => {
-                let bytes =
-                    std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+                let bytes = std::fs::read(self.content_path(file))
+                    .with_context(|| format!("reading {}", file.display()))?;
                 let mut snap = Snap::new(
                     name,
                     "Model",
@@ -718,8 +746,8 @@ impl Builder {
                 Ok(Some(snap))
             }
             "rbxmx" => {
-                let bytes =
-                    std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+                let bytes = std::fs::read(self.content_path(file))
+                    .with_context(|| format!("reading {}", file.display()))?;
                 let binary = crate::models::xml_to_binary(&bytes)
                     .with_context(|| format!("could not convert {} to binary", file.display()))?;
                 let mut snap = Snap::new(
@@ -745,15 +773,17 @@ impl Builder {
                         meta: meta.as_ref().map(|_| meta_path),
                     },
                 );
-                snap.properties
-                    .insert("Value".into(), Value::String(read_source(file)?));
+                snap.properties.insert(
+                    "Value".into(),
+                    Value::String(read_source(&self.content_path(file))?),
+                );
                 if let Some(meta) = meta {
                     snap.apply_meta(meta);
                 }
                 Ok(Some(snap))
             }
             "json" => {
-                let text = std::fs::read_to_string(file)
+                let text = std::fs::read_to_string(self.content_path(file))
                     .with_context(|| format!("reading {}", file.display()))?;
                 let value: Value = serde_json::from_str(&text)
                     .with_context(|| format!("{} is not valid JSON", file.display()))?;
@@ -772,7 +802,7 @@ impl Builder {
                 Ok(Some(snap))
             }
             "toml" => {
-                let text = std::fs::read_to_string(file)
+                let text = std::fs::read_to_string(self.content_path(file))
                     .with_context(|| format!("reading {}", file.display()))?;
                 let value: toml::Value = toml::from_str(&text)
                     .with_context(|| format!("{} is not valid TOML", file.display()))?;

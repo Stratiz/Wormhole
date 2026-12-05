@@ -46,6 +46,10 @@ type Context = {
 	warnings: { string },
 	-- Properties Studio doesn't let plugins set, as "Path.Property".
 	inaccessible: { string },
+	-- Models to reload even if the cache says they're current, because their
+	-- Studio content no longer matches what was loaded (keyed by path).
+	reload: { [string]: boolean },
+	reloadAll: boolean,
 }
 
 local Pull = {}
@@ -222,7 +226,8 @@ local function applyChildren(ctx: Context, instance: Instance, node: Node, path:
 end
 
 local function applyModel(ctx: Context, parent: Instance, existing: Instance?, node: Node, path: string)
-	if existing and node.modelHash and ModelCache.get(existing) == node.modelHash then
+	local trusted = not ctx.reloadAll and not ctx.reload[path]
+	if existing and node.modelHash and trusted and ModelCache.get(existing) == node.modelHash then
 		ctx.unchanged += 1
 		return
 	end
@@ -338,7 +343,12 @@ function Pull.run(command: any): any
 		changes = {},
 		warnings = {},
 		inaccessible = {},
+		reload = {},
+		reloadAll = command.reloadModels == true,
 	}
+	for _, path in command.reload or {} do
+		ctx.reload[Tree.join(path)] = true
+	end
 
 	local history = Services.ChangeHistoryService :: any
 	local recording = nil

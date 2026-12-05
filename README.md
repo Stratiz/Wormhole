@@ -129,7 +129,10 @@ Makes Studio match the files. With no targets, pulls the whole project. Targets 
 - Inside folders the project maps with `$path`, Studio children that have no file are removed (Rojo's default). Containers declared only with `$className` (like `Workspace`) keep their other children. Terrain and Camera are never removed.
 - `.rbxm` models are only reloaded when their file changed since Wormhole last loaded or saved them. The first pull after Studio restarts reloads them all once.
 - The whole pull is one undo step in Studio.
-- `--dry-run` reports what would change without touching Studio.
+- **Pull never silently throws away Studio work.** Before changing anything, it exports the folders it's about to replace (the same as a dry-run push) and compares them with the files of the worktree Studio last synced with. If Studio holds changes that were never pushed, it refuses and lists them. `--discard` pulls anyway. This compares Studio's actual contents with the files, so it doesn't depend on catching events while the edits happened. It adds about the time of a dry-run push, and it can't run until something has been synced since Studio started (the pull says so).
+- Properties Studio never lets plugins set (`Lighting.Technology`, `Workspace.PhysicsSteppingMethod`, ...) are listed in one note per pull rather than as warnings. Only `rojo build` applies them.
+- Counts are instances: `instances: 0 created, 2 updated, 0 removed, 7514 unchanged`.
+- `--dry-run` reports what would change without touching Studio, including whether a real pull would refuse.
 
 ### `wormhole push [TARGET...] [--all]`
 
@@ -142,7 +145,9 @@ Writes Studio's version of the targets to disk. Targets can be instance paths or
 - Script `Disabled`, a `RunContext` the file suffix can't express, attributes and tags are written to `.meta.json`, keeping any other keys already there.
 - Pushing something the project doesn't map is an error that says which project entry is missing.
 - Push refuses, writing nothing, when Studio holds another worktree's content, or when a file it would overwrite or delete changed on disk since Studio last got it, so Studio's copy is older. Push a narrower target, `pull` first, or pass `--force` if Studio's version should win.
-- `--dry-run` lists the file changes without writing.
+- Push never writes `.json`/`.toml` data modules, `.model.json` files or nested projects. When Studio's copy of a data module matches its file it's counted in one summary line (`--verbose` lists them); when it differs, push warns about that file.
+- Counts are files: `files: 0 added, 0 modified, 0 deleted, 6254 unchanged`.
+- `--dry-run` lists the file changes without writing, plus scripts that live outside every mapped folder (push and pull never see those).
 
 ### `wormhole exec <CODE | FILE | ->`
 
@@ -159,11 +164,17 @@ wormhole exec scripts/check-assets.luau
 - Changes the code makes to the place are one undo step.
 - The code runs in Edit mode with the plugin's permissions, so it can do anything a plugin can. That's no more access than any program on your machine already has, since such a program could also write to Studio's plugins folder.
 
+### `wormhole override <FILE>`
+
+Keeps a local, never-committed version of a file for Studio. It copies FILE to `.wormhole/overrides/<same path>`; edit the copy. `pull` sends the copy to Studio instead of the file and says so, `push` never writes it back, and `status` lists active overrides. `.wormhole/` holds a `.gitignore` of `*`, so nothing in it can be committed by accident. Delete the copy to stop overriding.
+
+Typical use: a test worktree that always needs `LocalFlags.freshPlayerDataInStudio = true` so play-testing never touches real player data.
+
 ### Other commands
 
 | Command | What it does |
 |---|---|
-| `wormhole status` | Checks that Studio and the plugin answer; prints the place and versions. |
+| `wormhole status` | Checks that Studio and the plugin answer; prints the place, what Studio holds, files changed since, scripts outside the mapped folders and local overrides. |
 | `wormhole map [PATH...]` | Shows which files back which instances. No Studio needed. |
 | `wormhole sourcemap [-o sourcemap.json]` | Writes a Rojo-compatible sourcemap for luau-lsp. |
 | `wormhole agents` | Prints the guide for AI agents ([AGENTS.md](AGENTS.md)). |
@@ -218,11 +229,18 @@ In short:
 
 Wormhole doesn't need the Studio MCP server, but they work together: anything changed in Studio through MCP can be saved to the repo with `wormhole push`.
 
+## Output
+
+Warnings and notes go to stdout, and stderr only carries errors that made a command fail, so the exit code alone says whether it worked. (PowerShell 5.1 shows anything on stderr as a `NativeCommandError` when you redirect with `2>&1`.) Every command that talks to Studio, and `map`, accepts `--json`.
+
+Places are named after their published name, looked up once per Studio session. Until that's known (or for places that aren't published), the place is shown by id alone, never by a placeholder such as `Place1`.
+
 ## Troubleshooting
 
 - **"no Roblox Studio session answered"**: Studio isn't open, the place is play-testing (only Edit mode answers), the plugin isn't installed (`wormhole plugin install`, then restart Studio), or Studio's HTTP permission prompt for Wormhole was denied. Re-allow it under *Plugins → Manage Plugins → Wormhole*. The Output window shows a `[Wormhole]` warning when requests fail for any reason other than "nothing is listening".
 - **"refusing to push: ... changed since Studio last got them"**: the listed files changed after Studio got them (a `git checkout`, `git pull`, or an edit that wasn't pulled), so Studio's copies are older. Push a narrower target to save only what you changed in Studio, `wormhole pull` if the files are right, or `--force` if Studio should win.
 - **"Studio holds ..., not this project"**: Studio was last pulled from another worktree. `wormhole pull` here switches it over.
+- **"refusing to pull: Studio has N change(s) that were never pushed"**: Studio holds work that the worktree it came from doesn't have. Push it first (the message says where), or rerun with `--discard` if it isn't wanted.
 - **"port 34880 is used by another program"**: something else holds the port. Free it, or change `DEFAULT_PORT` in `src/protocol.rs` and rebuild (the plugin is built with the same port).
 - **"the Studio plugin speaks protocol ..."**: the plugin and CLI versions don't match. The CLI installs the matching plugin; restart Studio.
 - **WSL**: the CLI finds the Windows plugins folder automatically. If Studio can't reach the CLI, enable WSL mirrored networking or run with `--bind 0.0.0.0`.

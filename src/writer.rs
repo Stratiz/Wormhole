@@ -33,6 +33,21 @@ pub struct WriteReport {
     /// Instances defined by files push never writes (data modules, `.model.json`,
     /// nested projects) that were left alone without a warning.
     pub read_only: Vec<ReadOnlySkip>,
+    /// Data modules whose Studio copy differs from what their file produces.
+    #[serde(skip)]
+    pub read_only_differs: Vec<String>,
+    /// Hash of the content written (or, in a dry run, that would be written)
+    /// to each added or modified file.
+    #[serde(skip)]
+    pub planned: std::collections::BTreeMap<String, String>,
+    /// Instance paths of models whose Studio content differs from their file.
+    #[serde(skip)]
+    pub changed_models: Vec<Vec<String>>,
+    /// Files left alone because they have a local override that Studio matches.
+    pub overridden: Vec<String>,
+    /// Files with a local override whose Studio version differs from it.
+    #[serde(skip)]
+    pub override_differs: Vec<String>,
     /// For every model-backed instance written or checked: the fingerprint a
     /// later pull will send for it, so the plugin can skip reloading it.
     #[serde(skip)]
@@ -51,6 +66,8 @@ pub struct ReadOnlySkip {
 
 pub struct Writer<'a> {
     project: &'a Project,
+    /// Local overrides (real file -> override); push never writes these files.
+    overrides: crate::overrides::OverrideMap,
     default_ext: &'static str,
     dry_run: bool,
     pub report: WriteReport,
@@ -75,11 +92,18 @@ impl Repr {
 impl<'a> Writer<'a> {
     pub fn new(project: &'a Project, root: &Snap, dry_run: bool) -> Writer<'a> {
         Writer {
+            overrides: Default::default(),
             project,
             default_ext: preferred_extension(root),
             dry_run,
             report: WriteReport::default(),
         }
+    }
+
+    /// Files with a local override are never written: Studio holds the override.
+    pub fn with_overrides(mut self, overrides: &crate::overrides::OverrideMap) -> Writer<'a> {
+        self.overrides = overrides.clone();
+        self
     }
 
     /// Writes Studio's version of the instance at `path`.
@@ -146,16 +170,25 @@ impl<'a> Writer<'a> {
                         // Studio's module can be compared with the source the file produces.
                         ReadOnlyKind::JsonModule | ReadOnlyKind::TomlModule => {
                             if node.source.is_some() && node.source == existing.source {
-                                self.report.read_only.push(ReadOnlySkip { instance: label, file, matches: true });
+                                self.report.read_only.push(ReadOnlySkip {
+                                    instance: label,
+                                    file,
+                                    matches: true,
+                                });
                             } else {
                                 self.report.warnings.push(format!(
                                     "{label}: Studio's version differs from the {} {file}, which push never writes; make the change in that file",
                                     kind.describe()
                                 ));
+                                self.report.read_only_differs.push(file);
                             }
                         }
                         ReadOnlyKind::ModelJson | ReadOnlyKind::NestedProject => {
-                            self.report.read_only.push(ReadOnlySkip { instance: label, file, matches: false });
+                            self.report.read_only.push(ReadOnlySkip {
+                                instance: label,
+                                file,
+                                matches: false,
+                            });
                         }
                     }
                     return Ok(());
@@ -335,8 +368,14 @@ impl<'a> Writer<'a> {
                     Ok(bytes) => Some(bytes),
                     Err(_) => None,
                 };
+                let same = existing_binary
+                    .as_deref()
+                    .is_some_and(|old| models::same_content(old, &binary));
+                if !same {
+                    self.report.changed_models.push(path.to_vec());
+                }
                 let on_disk = match existing_binary {
-                    Some(old) if models::same_content(&old, &binary) => {
+                    Some(old) if same => {
                         self.report.unchanged += 1;
                         old
                     }
@@ -745,6 +784,22 @@ impl<'a> Writer<'a> {
     }
 
     fn write_bytes(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        if let Some(override_file) = self.overrides.get(path) {
+            let rel = self.rel(path);
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+            let wanted = std::fs::read(override_file).unwrap_or_default();
+            if text(&wanted) == text(bytes) {
+                self.report.unchanged += 1;
+                self.report.overridden.push(rel);
+            } else {
+                self.report.warnings.push(format!(
+                    "{rel}: has a local override ({}), so Studio's version was not written; edit the override, or delete it and push again",
+                    crate::overrides::rel(self.project, override_file)
+                ));
+                self.report.override_differs.push(rel);
+            }
+            return Ok(());
+        }
         let existed = path.exists() && !self.was_deleted(path);
         if existed && std::fs::read(path).is_ok_and(|current| current == bytes) {
             self.report.unchanged += 1;
@@ -758,6 +813,9 @@ impl<'a> Writer<'a> {
             std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
         }
         let rel = self.rel(path);
+        self.report
+            .planned
+            .insert(rel.clone(), crate::baseline::hash_bytes(bytes));
         // A file deleted earlier in this push and written again counts as modified.
         if let Some(index) = self.report.deleted.iter().position(|d| *d == rel) {
             self.report.deleted.remove(index);

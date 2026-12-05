@@ -469,6 +469,82 @@ local testsOk, testsError = pcall(function()
 		check(body.result and body.result.returns and body.result.returns[1] == '{"a":1}', "tables are returned as JSON")
 	end
 
+	section("pull keeps unpushed Studio work")
+	do
+		local shared = studio:find("ReplicatedStorage/Shared")
+		shared:FindFirstChild("Util").Source = "return 'unpushed edit'\n"
+		local fresh = Instance.new("ModuleScript")
+		fresh.Name = "Unpushed"
+		fresh.Source = "return 'made in studio'\n"
+		fresh.Parent = shared
+
+		local refused = cli(project, { "pull" })
+		check(refused.code == 1, "pull refuses while Studio holds unpushed changes")
+		check(string.find(refused.stderr, "M src/shared/Util/init.luau", 1, true) ~= nil, "the refusal lists the edited script")
+		check(string.find(refused.stderr, "A src/shared/Unpushed.luau", 1, true) ~= nil, "the refusal lists the new script")
+		check(shared:FindFirstChild("Util").Source == "return 'unpushed edit'\n", "the edit is still in Studio")
+		check(shared:FindFirstChild("Unpushed") ~= nil, "the new script is still in Studio")
+
+		local preview = cli(project, { "pull", "--dry-run" })
+		check(preview.code == 0, "a dry-run pull still works")
+		check(string.find(preview.stdout, "a real pull would refuse", 1, true) ~= nil, "the dry run warns")
+
+		local unrelated = cli(project, { "pull", "src/shared/Lib/Helper.luau" })
+		check(unrelated.code == 0, "pulling something else still works")
+
+		local saved = cli(project, { "push", "ReplicatedStorage/Shared/Util", "ReplicatedStorage/Shared/Unpushed" })
+		check(saved.code == 0, "pushing the changes works")
+		check(cli(project, { "pull" }).code == 0, "after pushing, the pull goes through")
+		check(shared:FindFirstChild("Util").Source == "return 'unpushed edit'\n", "and keeps the saved edit")
+
+		studio:find("Workspace/Map/Floor").Name = "Moved"
+		local model = cli(project, { "pull" })
+		check(model.code == 1, "an edited model blocks the pull too")
+		check(string.find(model.stderr, "M assets/Map.rbxm", 1, true) ~= nil, "the refusal lists the model file")
+
+		shared:FindFirstChild("Util").Source = "return 'throw this away'\n"
+		local discarded = cli(project, { "pull", "--discard" })
+		check(discarded.code == 0, "--discard pulls anyway")
+		check(shared:FindFirstChild("Util").Source == "return 'unpushed edit'\n", "--discard reverts the script")
+		check(studio:find("Workspace/Map/Floor") ~= nil and studio:find("Workspace/Map/Moved") == nil, "--discard reverts the model")
+		check(cli(project, { "pull" }).code == 0, "afterwards pulls go through again")
+	end
+
+	section("local overrides")
+	do
+		local made = cli(project, { "override", "src/shared/Lib/Helper.luau" })
+		check(made.code == 0, "override exits 0")
+		local copy = project .. "/.wormhole/overrides/src/shared/Lib/Helper.luau"
+		check(read(copy) == "return 42\n", "the override starts as a copy of the file")
+		check(read(project .. "/.wormhole/.gitignore") ~= nil, ".wormhole ignores itself")
+		write(copy, "return 'local override'\n")
+		local untracked = git(project, { "status", "--porcelain" }).stdout
+		check(not string.find(untracked, ".wormhole", 1, true), "git doesn't see the override")
+
+		local pulled = cli(project, { "pull" })
+		check(pulled.code == 0, "pull with an override works")
+		check(string.find(pulled.stdout, "local overrides sent instead of the files: src/shared/Lib/Helper.luau", 1, true) ~= nil, "pull says it sent the override")
+		local helper = studio:find("ReplicatedStorage/Shared/Lib/Helper")
+		check(helper.Source == "return 'local override'\n", "Studio gets the override")
+
+		local pushed = cli(project, { "push", "ReplicatedStorage/Shared" })
+		check(pushed.code == 0, "push works with an override in place")
+		check(read(project .. "/src/shared/Lib/Helper.luau") == "return 42\n", "push never writes the override into the file")
+		check(string.find(pushed.stdout, "with a local override left alone", 1, true) ~= nil, "push says it left the file alone")
+		check(string.find(cli(project, { "status" }).stdout, "local overrides", 1, true) ~= nil, "status lists overrides")
+
+		helper.Source = "return 'edited in studio'\n"
+		local warned = cli(project, { "push", "ReplicatedStorage/Shared", "--dry-run" })
+		check(string.find(warned.stdout, "has a local override", 1, true) ~= nil, "push warns when Studio changed an overridden module")
+		local guarded = cli(project, { "pull" })
+		check(guarded.code == 1 and string.find(guarded.stderr, "src/shared/Lib/Helper.luau", 1, true) ~= nil, "pull won't silently drop that change")
+
+		fs.removeFile(copy)
+		local restored = cli(project, { "pull", "--discard" })
+		check(restored.code == 0, "pull --discard works")
+		check(studio:find("ReplicatedStorage/Shared/Lib/Helper").Source == "return 42\n", "without the override, Studio gets the file again")
+	end
+
 	section("status knows what Studio holds")
 	do
 		local result = cli(project, { "status", "--json" })
@@ -596,6 +672,10 @@ local testsOk, testsError = pcall(function()
 		local ambiguous = cli(other, { "status" })
 		check(ambiguous.code ~= 0, "two sessions without a target is an error")
 		check(string.find(ambiguous.stderr, "Second Place", 1, true) ~= nil, "the error lists the sessions")
+
+		local fresh = cli(other, { "pull", "--place", "999" })
+		check(fresh.code == 0, "pulling into a Studio that hasn't synced yet works")
+		check(string.find(fresh.stdout, "couldn't check Studio for unpushed changes", 1, true) ~= nil, "and says it couldn't check for unpushed changes")
 
 		local targeted = cli(other, { "status", "--place", "999", "--json" })
 		check(targeted.code == 0 and json(targeted).session.placeName == "Second Place", "--place picks the session")

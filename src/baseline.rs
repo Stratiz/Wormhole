@@ -180,6 +180,69 @@ impl Baseline {
         conflicts
     }
 
+    /// The changes Studio holds that it never got from these files, judged from
+    /// a dry-run push of the same instances: what a pull would throw away.
+    ///
+    /// A difference only counts when this record shows Studio's side moved:
+    /// Studio's version differs from what it last got. Files that changed on
+    /// disk while Studio kept what it got (a checkout) are what pulls are for.
+    /// Returned as push would list them: "A", "M" or "D" and the file.
+    pub fn studio_edits(&self, project: &Project, planned: &WriteReport) -> Vec<String> {
+        let is_model = |file: &str| file.ends_with(".rbxm") || file.ends_with(".rbxmx");
+        let unchanged_on_disk = |file: &str, recorded: &String| {
+            hash_file(&project.dir.join(file)).as_ref() == Some(recorded)
+        };
+        // Studio's version (as push would write it) differs from what Studio got.
+        // Model bytes always differ from Studio's serialization, so for models
+        // only "the file didn't change, yet Studio differs from it" can be told.
+        let studio_moved = |file: &str, recorded: &String| {
+            unchanged_on_disk(file, recorded)
+                || (!is_model(file) && planned.planned.get(file) != Some(recorded))
+        };
+
+        let mut edits = Vec::new();
+        for file in &planned.modified {
+            // Without a record, Studio's copy came from somewhere else (another
+            // worktree or an older place file), not from edits made here.
+            if let Some(recorded) = self.files.get(file)
+                && studio_moved(file, recorded)
+            {
+                edits.push(format!("M {file}"));
+            }
+        }
+        for file in &planned.added {
+            let edited = match self.files.get(file) {
+                // Studio has an instance no file ever gave it: made in Studio.
+                None => true,
+                // The file was removed on disk; did Studio change it meanwhile?
+                Some(recorded) => !is_model(file) && planned.planned.get(file) != Some(recorded),
+            };
+            if edited {
+                edits.push(format!("A {file}"));
+            }
+        }
+        for file in &planned.deleted {
+            // Studio got this file and no longer has its instance.
+            if self.files.contains_key(file) {
+                edits.push(format!("D {file}"));
+            }
+        }
+        // Studio changed a module that was pulled from a local override.
+        for file in &planned.override_differs {
+            edits.push(format!(
+                "M {file} (it has a local override: copy Studio's change into the override to keep it)"
+            ));
+        }
+        for file in &planned.read_only_differs {
+            if let Some(recorded) = self.files.get(file)
+                && unchanged_on_disk(file, recorded)
+            {
+                edits.push(format!("M {file}"));
+            }
+        }
+        edits
+    }
+
     /// Compares the project's files with what Studio last got.
     pub fn drift(&self, project: &Project, root: &Snap) -> Drift {
         let mut current = BTreeMap::new();
@@ -273,6 +336,73 @@ mod tests {
         let a = root.find(&segments("ReplicatedStorage/Shared/A")).unwrap();
         baseline.record_pull(&p, &[a], false);
         assert_eq!(baseline.drift(&p, &root).count(), 1);
+    }
+
+    #[test]
+    fn tells_studio_edits_from_newer_files() {
+        let project = TempProject::new(PLACE);
+        project
+            .write("src/Edited.luau", "e1")
+            .write("src/CheckedOut.luau", "c1")
+            .write("src/Both.luau", "b1")
+            .write("src/StudioDeleted.luau", "d1")
+            .write("src/DiskDeleted.luau", "x1")
+            .write("src/Model.rbxm", "m1")
+            .write("src/ModelCheckedOut.rbxm", "n1");
+        let (p, root, _) = project.load();
+        let mut baseline = Baseline::default();
+        baseline.record_pull(&p, &[&root], true);
+
+        // On disk since the pull: a checkout changed, added and removed files.
+        project
+            .write("src/CheckedOut.luau", "c2")
+            .write("src/Both.luau", "b2")
+            .write("src/DiskNew.luau", "new on disk")
+            .write("src/ModelCheckedOut.rbxm", "n2");
+        std::fs::remove_file(project.dir.join("src/DiskDeleted.luau")).unwrap();
+
+        // What a dry-run push of Studio would do to the files.
+        let planned_hash = |text: &str| hash_bytes(text.as_bytes());
+        let mut planned = WriteReport {
+            modified: [
+                "src/Edited.luau",          // Studio edited it
+                "src/CheckedOut.luau",      // Studio still has c1
+                "src/Both.luau",            // Studio edited b1, disk has b2
+                "src/Model.rbxm",           // file unchanged, Studio differs
+                "src/ModelCheckedOut.rbxm", // file changed, can't tell
+            ]
+            .map(String::from)
+            .to_vec(),
+            added: ["src/StudioNew.luau", "src/DiskDeleted.luau"]
+                .map(String::from)
+                .to_vec(),
+            deleted: ["src/StudioDeleted.luau", "src/DiskNew.luau"]
+                .map(String::from)
+                .to_vec(),
+            ..WriteReport::default()
+        };
+        for (file, content) in [
+            ("src/Edited.luau", "e2"),
+            ("src/CheckedOut.luau", "c1"),
+            ("src/Both.luau", "b3"),
+            ("src/Model.rbxm", "studio bytes"),
+            ("src/ModelCheckedOut.rbxm", "studio bytes"),
+            ("src/StudioNew.luau", "made in studio"),
+            ("src/DiskDeleted.luau", "x1"),
+        ] {
+            planned.planned.insert(file.into(), planned_hash(content));
+        }
+
+        assert_eq!(
+            baseline.studio_edits(&p, &planned),
+            [
+                "M src/Edited.luau",
+                "M src/Both.luau",
+                "M src/Model.rbxm",
+                "A src/StudioNew.luau",
+                "D src/StudioDeleted.luau",
+            ]
+        );
     }
 
     #[test]
