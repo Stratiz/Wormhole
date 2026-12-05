@@ -101,7 +101,7 @@ write(project .. "/default.project.json", serde.encode("json", {
 			Server = { ["$path"] = "src/server" },
 		},
 		Workspace = {
-			["$properties"] = { Gravity = 100 },
+			["$properties"] = { Gravity = 100, NotARealProperty = 1 },
 			Map = { ["$path"] = "assets/Map.rbxm" },
 		},
 	},
@@ -221,6 +221,38 @@ local testsOk, testsError = pcall(function()
 		check(table.find(studio.history, "finish:Commit") ~= nil, "pull was one committed undo step")
 	end
 
+	section("output")
+	do
+		local dry = cli(project, { "pull", "--dry-run" })
+		check(string.find(dry.stdout, "instances: 0 would be created", 1, true) ~= nil, "pull counts are labeled as instances")
+		check(dry.stderr == "", "a clean pull writes nothing to stderr")
+		check(string.find(dry.stdout, "skipped 1 property plugins can't set", 1, true) ~= nil, "properties plugins can't set are one note")
+		check(string.find(dry.stdout, "Workspace.NotARealProperty", 1, true) ~= nil, "the note names the property")
+		check(not string.find(dry.stdout, "warning:", 1, true), "they are not warnings")
+	end
+
+	section("scripts outside mapped folders")
+	do
+		local probe = Instance.new("Script")
+		probe.Name = "ProbeServer"
+		probe.Parent = studio.game:GetService("Workspace")
+		local loose = Instance.new("ModuleScript")
+		loose.Name = "Loose"
+		loose.Parent = studio.game:GetService("ServerScriptService")
+
+		local status = cli(project, { "status" })
+		check(string.find(status.stdout, "2 script(s) outside the mapped folders", 1, true) ~= nil, "status counts unmapped scripts")
+		check(string.find(status.stdout, "ServerScriptService/Loose, Workspace/ProbeServer", 1, true) ~= nil, "status names them")
+		check(json(cli(project, { "status", "--json" })).unmappedScriptCount == 2, "status --json reports them")
+		local dry = cli(project, { "push", "--all", "--dry-run" })
+		check(string.find(dry.stdout, "Workspace/ProbeServer", 1, true) ~= nil, "a dry-run push lists them")
+
+		probe:Destroy()
+		loose:Destroy()
+		local clean = cli(project, { "status" })
+		check(string.find(clean.stdout, "no scripts outside the mapped folders", 1, true) ~= nil, "status says when there are none")
+	end
+
 	section("pull (again, nothing changed)")
 	do
 		local result = cli(project, { "pull", "--json" })
@@ -315,6 +347,26 @@ local testsOk, testsError = pcall(function()
 		local crateFile = read(src .. "/Crate.rbxm")
 		local crate = if crateFile then roblox.deserializeModel(crateFile) else {}
 		check(#crate == 1 and crate[1].ClassName == "Part" and crate[1].Name == "Crate", "rbxm content is the part")
+	end
+
+	section("data modules on push")
+	do
+		local quiet = cli(project, { "push", "ReplicatedStorage/Shared", "--dry-run" })
+		check(string.find(quiet.stdout, "files: 0 would be added", 1, true) ~= nil, "push counts are labeled as files")
+		check(string.find(quiet.stdout, "1 data module(s) (.json/.toml) match their files", 1, true) ~= nil, "matching data modules are one summary line")
+		check(string.find(quiet.stdout, "1 instance(s) from .model.json files", 1, true) ~= nil, "model.json instances are summarized too")
+		check(not string.find(quiet.stdout, "Config.json", 1, true), "the files aren't listed without --verbose")
+		check(quiet.stderr == "", "a clean dry-run push writes nothing to stderr")
+
+		local verbose = cli(project, { "push", "ReplicatedStorage/Shared", "--dry-run", "--verbose" })
+		check(string.find(verbose.stdout, "ReplicatedStorage/Shared/Config <- src/shared/Config.json", 1, true) ~= nil, "--verbose lists them")
+
+		local config = studio:find("ReplicatedStorage/Shared/Config")
+		local original = config.Source
+		config.Source = "return { speed = 99 }\n"
+		local differs = cli(project, { "push", "ReplicatedStorage/Shared", "--dry-run" })
+		check(string.find(differs.stdout, "warning: ReplicatedStorage/Shared/Config: Studio's version differs from the .json module src/shared/Config.json", 1, true) ~= nil, "a data module that differs still warns")
+		config.Source = original
 	end
 
 	section("push again is a no-op")
@@ -444,12 +496,12 @@ local testsOk, testsError = pcall(function()
 		check(table.find(drift.added or {}, "src/shared/FeatureOnly.luau") ~= nil, "status lists files added by the checkout")
 
 		local exec = cli(project, { "exec", "return 1" })
-		check(string.find(exec.stderr, "changed since Studio last got them", 1, true) ~= nil, "exec warns that Studio runs older code")
+		check(string.find(exec.stdout, "changed since Studio last got them", 1, true) ~= nil, "exec warns that Studio runs older code")
 
 		studio:find("ReplicatedStorage/Shared/Util").Source = "return 'edited after checkout'\n"
 		local preview = cli(project, { "push", "ReplicatedStorage/Shared", "--dry-run" })
 		check(preview.code == 0, "a dry run still works")
-		check(string.find(preview.stderr, "a real push would refuse", 1, true) ~= nil, "the dry run warns about the conflict")
+		check(string.find(preview.stdout, "a real push would refuse", 1, true) ~= nil, "the dry run warns about the conflict")
 
 		local refused = cli(project, { "push", "ReplicatedStorage/Shared" })
 		check(refused.code == 1, "push refuses to overwrite files Studio has older copies of")
@@ -494,7 +546,7 @@ local testsOk, testsError = pcall(function()
 		check(string.find(readable.stdout, "Run `wormhole pull` here to switch Studio", 1, true) ~= nil, "status says how to switch")
 
 		local exec = cli(project, { "exec", "return 1" })
-		check(string.find(exec.stderr, "game-wt2", 1, true) ~= nil, "exec says Studio holds the other worktree")
+		check(string.find(exec.stdout, "game-wt2", 1, true) ~= nil, "exec says Studio holds the other worktree")
 
 		local before = read(project .. "/src/server/Client.client.luau")
 		local refused = cli(project, { "push", "ServerScriptService/Server" })

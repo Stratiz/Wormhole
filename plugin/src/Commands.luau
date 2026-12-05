@@ -5,6 +5,7 @@
 local Exec = require(script.Parent.Exec)
 local Pull = require(script.Parent.Pull)
 local Push = require(script.Parent.Push)
+local Scan = require(script.Parent.Scan)
 
 local Commands = {}
 
@@ -32,16 +33,23 @@ end
 function Commands.run(command: any): any
 	local kind = command.kind
 	local ok, result = xpcall(function()
+		local result
 		if kind == "ping" then
-			return { ok = true, studioVersion = studioVersion() }
+			result = { ok = true, studioVersion = studioVersion() }
 		elseif kind == "pull" then
 			return Pull.run(command)
 		elseif kind == "push" then
-			return Push.run(command)
+			result = Push.run(command)
 		elseif kind == "exec" then
 			return Exec.run(command)
+		else
+			return { ok = false, error = `this plugin does not know the command "{kind}"; update it with \`wormhole plugin install\`` }
 		end
-		return { ok = false, error = `this plugin does not know the command "{kind}"; update it with \`wormhole plugin install\`` }
+		-- Status and dry-run pushes also list scripts outside the mapped folders.
+		if command.mappedRoots ~= nil then
+			result.unmappedScripts, result.unmappedScriptCount = Scan.unmappedScripts(command.mappedRoots)
+		end
+		return result
 	end, debug.traceback)
 
 	if not ok then

@@ -245,8 +245,26 @@ function Values.decodeAttribute(value: any): any
 	error("attribute values other than strings, numbers and booleans must be explicit")
 end
 
---- Sets a property if it differs. Returns true when it changed.
-function Values.setProperty(instance: Instance, name: string, value: any, dryRun: boolean): boolean
+-- Error messages Studio gives when a plugin may not write a property.
+local NOT_ALLOWED = { "lacking capability", "lacking permission", "cannot be written", "cannot write", "not scriptable" }
+
+local function notAllowed(message: string): boolean
+	local lower = string.lower(message)
+	for _, pattern in NOT_ALLOWED do
+		if string.find(lower, pattern, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Properties found to be off-limits to plugins earlier in this session, so
+-- dry runs (which never write) can tell too. Keyed by "ClassName.Property".
+local offLimits: { [string]: boolean } = {}
+
+--- Sets a property if it differs. Returns "same", "changed", or "inaccessible"
+--- when Studio doesn't let plugins see or set it. Errors for anything else.
+function Values.setProperty(instance: Instance, name: string, value: any, dryRun: boolean): string
 	if name == "Disabled" and type(value) == "boolean" then
 		local hasEnabled = pcall(function()
 			return (instance :: any).Enabled
@@ -255,20 +273,34 @@ function Values.setProperty(instance: Instance, name: string, value: any, dryRun
 			name, value = "Enabled", not value
 		end
 	end
+	local key = `{instance.ClassName}.{name}`
+	if offLimits[key] then
+		return "inaccessible"
+	end
 	local readable, current = pcall(function()
 		return (instance :: any)[name]
 	end)
 	if not readable then
-		error(`{instance.ClassName} has no property {name}`)
+		-- Hidden from scripts (or misspelled): either way a plugin can't set it.
+		return "inaccessible"
 	end
 	local decoded = Values.decode(value, current)
 	if current == decoded then
-		return false
+		return "same"
 	end
 	if not dryRun then
-		(instance :: any)[name] = decoded
+		local written, problem = pcall(function()
+			(instance :: any)[name] = decoded
+		end)
+		if not written then
+			if notAllowed(tostring(problem)) then
+				offLimits[key] = true
+				return "inaccessible"
+			end
+			error(problem, 0)
+		end
 	end
-	return true
+	return "changed"
 end
 
 local function round(n: number): number

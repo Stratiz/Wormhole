@@ -13,8 +13,6 @@ local Values = require(script.Parent.Values)
 local Scripts = require(script.Parent.Scripts)
 local Tree = require(script.Parent.Tree)
 local Base64 = require(script.Parent.Base64)
-local Fingerprint = require(script.Parent.Fingerprint)
-local ModelCache = require(script.Parent.ModelCache)
 
 local SEPARATOR = "\31"
 
@@ -55,7 +53,8 @@ local function exportModel(instance: Instance, path: string): string
 	if not ok then
 		error(`could not export {path}: {bytes}`)
 	end
-	ModelCache.set(instance, Fingerprint(bytes))
+	-- The model cache is only updated from the CLI's reply, which reports what
+	-- actually ended up on disk; a dry run or refused push writes nothing.
 	return Base64.encode(bytes)
 end
 

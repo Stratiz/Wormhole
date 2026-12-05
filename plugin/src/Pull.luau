@@ -44,6 +44,8 @@ type Context = {
 	unchanged: number,
 	changes: { { kind: string, path: string, className: string } },
 	warnings: { string },
+	-- Properties Studio doesn't let plugins set, as "Path.Property".
+	inaccessible: { string },
 }
 
 local Pull = {}
@@ -79,8 +81,13 @@ local function applyValues(ctx: Context, instance: Instance, node: Node, path: s
 		local ok, result = pcall(Values.setProperty, instance, name, value, dryRun)
 		if not ok then
 			table.insert(ctx.warnings, `{path}: could not set {name}: {result}`)
-		elseif result then
+		elseif result == "changed" then
 			changed = true
+		elseif result == "inaccessible" then
+			local label = `{path}.{name}`
+			if not table.find(ctx.inaccessible, label) then
+				table.insert(ctx.inaccessible, label)
+			end
 		end
 	end
 
@@ -330,6 +337,7 @@ function Pull.run(command: any): any
 		unchanged = 0,
 		changes = {},
 		warnings = {},
+		inaccessible = {},
 	}
 
 	local history = Services.ChangeHistoryService :: any
@@ -363,6 +371,7 @@ function Pull.run(command: any): any
 		unchanged = ctx.unchanged,
 		changes = ctx.changes,
 		warnings = ctx.warnings,
+		inaccessible = ctx.inaccessible,
 	}
 end
 

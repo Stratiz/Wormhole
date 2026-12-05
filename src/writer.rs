@@ -30,10 +30,23 @@ pub struct WriteReport {
     pub unchanged: u64,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+    /// Instances defined by files push never writes (data modules, `.model.json`,
+    /// nested projects) that were left alone without a warning.
+    pub read_only: Vec<ReadOnlySkip>,
     /// For every model-backed instance written or checked: the fingerprint a
     /// later pull will send for it, so the plugin can skip reloading it.
     #[serde(skip)]
     pub model_fingerprints: Vec<(Vec<String>, String)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadOnlySkip {
+    pub instance: String,
+    pub file: String,
+    /// True when Studio's version was compared with the file and matched.
+    /// `.model.json` files and nested projects can't be compared.
+    pub matches: bool,
 }
 
 pub struct Writer<'a> {
@@ -128,11 +141,23 @@ impl<'a> Writer<'a> {
         if let Some(existing) = existing {
             match &existing.backing {
                 Backing::ReadOnly { file, kind } => {
-                    self.report.warnings.push(format!(
-                        "{label}: not written, it is defined by the {} {} (edit that file directly)",
-                        kind.describe(),
-                        self.rel(file)
-                    ));
+                    let file = self.rel(file);
+                    match kind {
+                        // Studio's module can be compared with the source the file produces.
+                        ReadOnlyKind::JsonModule | ReadOnlyKind::TomlModule => {
+                            if node.source.is_some() && node.source == existing.source {
+                                self.report.read_only.push(ReadOnlySkip { instance: label, file, matches: true });
+                            } else {
+                                self.report.warnings.push(format!(
+                                    "{label}: Studio's version differs from the {} {file}, which push never writes; make the change in that file",
+                                    kind.describe()
+                                ));
+                            }
+                        }
+                        ReadOnlyKind::ModelJson | ReadOnlyKind::NestedProject => {
+                            self.report.read_only.push(ReadOnlySkip { instance: label, file, matches: false });
+                        }
+                    }
                     return Ok(());
                 }
                 Backing::Virtual => return self.reconcile_virtual(existing, node, path),

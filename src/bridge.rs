@@ -98,7 +98,7 @@ pub fn run(
             && !options.quiet
             && started.elapsed() > Duration::from_secs(2)
         {
-            eprintln!(
+            println!(
                 "Waiting for Roblox Studio on {}:{} (is Studio open with the Wormhole plugin?)...",
                 options.bind, options.port
             );
@@ -158,7 +158,7 @@ pub fn run(
                 }
                 respond_json(request, 200, &command_body);
                 if !options.quiet && session.plugin_version != env!("CARGO_PKG_VERSION") {
-                    eprintln!(
+                    println!(
                         "note: the Studio plugin is v{} and this CLI is v{}; run `wormhole plugin install` and restart Studio to update it",
                         session.plugin_version,
                         env!("CARGO_PKG_VERSION")
@@ -413,7 +413,7 @@ fn bind(options: &BridgeOptions) -> Result<Server> {
                     );
                 }
                 if !announced && !options.quiet {
-                    eprintln!(
+                    println!(
                         "Another wormhole command is talking to Studio; waiting for it to finish..."
                     );
                     announced = true;

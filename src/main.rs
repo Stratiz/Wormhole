@@ -83,6 +83,9 @@ enum Command {
         /// got them, or when Studio holds another worktree's content.
         #[arg(long)]
         force: bool,
+        /// List every instance push left alone because its file is read-only.
+        #[arg(long)]
+        verbose: bool,
         #[command(flatten)]
         studio: StudioArgs,
     },
@@ -212,8 +215,9 @@ fn run(cli: Cli) -> Result<bool> {
             project,
             dry_run,
             force,
+            verbose,
             studio,
-        } => push(&targets, all, &project, dry_run, force, &studio),
+        } => push(&targets, all, &project, dry_run, force, verbose, &studio),
         Command::Exec {
             code,
             project,
@@ -412,12 +416,14 @@ fn pull(
         );
         return Ok(result.ok);
     }
+    // Non-fatal output goes to stdout: some shells (PowerShell 5.1 with 2>&1)
+    // show anything on stderr as a failure. The exit code says whether it worked.
     if let Some(warning) = record_warning {
-        eprintln!("warning: {warning}");
+        println!("warning: {warning}");
     }
 
     for warning in warnings {
-        eprintln!("warning: {warning}");
+        println!("warning: {warning}");
     }
     if !result.ok {
         bail!(
@@ -444,14 +450,22 @@ fn pull(
     );
     let would = if dry_run { "would be " } else { "" };
     println!(
-        "  {} {would}created, {} {would}updated, {} {would}removed, {} unchanged",
+        "  instances: {} {would}created, {} {would}updated, {} {would}removed, {} unchanged",
         result.created, result.updated, result.removed, result.unchanged
     );
     if let Some(message) = switched {
         println!("  {message}");
     }
+    if !result.inaccessible.is_empty() {
+        println!(
+            "  note: skipped {} propert{} plugins can't set (rojo build applies them): {}",
+            result.inaccessible.len(),
+            if result.inaccessible.len() == 1 { "y" } else { "ies" },
+            result.inaccessible.join(", ")
+        );
+    }
     for warning in &result.warnings {
-        eprintln!("warning: {warning}");
+        println!("warning: {warning}");
     }
     Ok(true)
 }
@@ -462,6 +476,7 @@ fn push(
     project_args: &ProjectArgs,
     dry_run: bool,
     force: bool,
+    verbose: bool,
     studio: &StudioArgs,
 ) -> Result<bool> {
     let loaded = load(project_args)?;
@@ -502,6 +517,9 @@ fn push(
 
     let mut payload = Map::new();
     payload.insert("targets".into(), serde_json::to_value(&push_targets)?);
+    if dry_run {
+        payload.insert("mappedRoots".into(), json!(mapped_roots(root)));
+    }
 
     // Files are written as soon as Studio's export arrives. First a dry run finds
     // files that changed since Studio last got them (Studio's copy would be
@@ -513,6 +531,7 @@ fn push(
     let mut baseline = Baseline::load(project, &git);
     let mut writer = Writer::new(project, root, dry_run);
     let mut conflicts = Vec::new();
+    let mut unmapped: (Vec<String>, u64) = (Vec::new(), 0);
     let mut failure: Option<anyhow::Error> = None;
     let outcome = bridge::run(
         &bridge_options(studio, Some(project)),
@@ -565,6 +584,7 @@ fn push(
                     .extend(result.warnings.iter().cloned());
             };
 
+            unmapped = (result.unmapped_scripts.clone(), result.unmapped_script_count);
             let mut preview = Writer::new(project, root, true);
             apply(&mut preview);
             conflicts = baseline.conflicts(project, &preview.report);
@@ -613,6 +633,8 @@ fn push(
                 "dryRun": dry_run,
                 "report": report,
                 "conflicts": conflicts,
+                "unmappedScripts": unmapped.0,
+                "unmappedScriptCount": unmapped.1,
                 "notes": notes,
                 "projectWarnings": warnings,
             }))?
@@ -621,10 +643,10 @@ fn push(
     }
 
     for warning in warnings {
-        eprintln!("warning: {warning}");
+        println!("warning: {warning}");
     }
     for note in &notes {
-        eprintln!("note: {note}");
+        println!("note: {note}");
     }
     let verb = if dry_run {
         "Dry run: pushing"
@@ -648,14 +670,18 @@ fn push(
     );
     let would = if dry_run { "would be " } else { "" };
     println!(
-        "  {} {would}added, {} {would}modified, {} {would}deleted, {} unchanged",
+        "  files: {} {would}added, {} {would}modified, {} {would}deleted, {} unchanged",
         report.added.len(),
         report.modified.len(),
         report.deleted.len(),
         report.unchanged
     );
+    print_read_only(&report.read_only, verbose);
+    if dry_run {
+        print_unmapped(&unmapped.0, unmapped.1);
+    }
     for warning in report.warnings.iter().chain(&record_warning) {
-        eprintln!("warning: {warning}");
+        println!("warning: {warning}");
     }
     if !conflicts.is_empty() {
         let what = if dry_run {
@@ -663,15 +689,59 @@ fn push(
         } else {
             "--force overwrote files that changed since Studio last got them"
         };
-        eprintln!("warning: {what}:");
+        println!("warning: {what}:");
         for conflict in &conflicts {
-            eprintln!("  {} ({})", conflict.file, conflict.reason);
+            println!("  {} ({})", conflict.file, conflict.reason);
         }
     }
     for error in &report.errors {
         eprintln!("error: {error}");
     }
     Ok(ok)
+}
+
+/// Instance paths of the top-most project nodes backed by files.
+fn mapped_roots(root: &Snap) -> Vec<Vec<String>> {
+    let mut roots = Vec::new();
+    collect_path_mounts(root, &mut Vec::new(), &mut roots);
+    roots
+}
+
+/// Lists scripts that no mapped folder contains, which push and pull ignore.
+fn print_unmapped(scripts: &[String], count: u64) {
+    if count == 0 {
+        println!("  no scripts outside the mapped folders");
+        return;
+    }
+    let more = count.saturating_sub(scripts.len() as u64);
+    let more = if more > 0 { format!(", and {more} more") } else { String::new() };
+    println!(
+        "  {count} script(s) outside the mapped folders (push and pull ignore them): {}{more}",
+        scripts.join(", ")
+    );
+}
+
+/// Summarizes instances push left alone because their files are read-only.
+fn print_read_only(skipped: &[writer::ReadOnlySkip], verbose: bool) {
+    let (matching, unchecked): (Vec<_>, Vec<_>) = skipped.iter().partition(|s| s.matches);
+    let hint = if verbose { "" } else { " (--verbose lists them)" };
+    if !matching.is_empty() {
+        println!(
+            "  {} data module(s) (.json/.toml) match their files and were left alone{hint}",
+            matching.len()
+        );
+    }
+    if !unchecked.is_empty() {
+        println!(
+            "  {} instance(s) from .model.json files or nested projects were left alone; push never writes those, so change them in their files{hint}",
+            unchecked.len()
+        );
+    }
+    if verbose {
+        for skip in skipped {
+            println!("    {} <- {}", skip.instance, skip.file);
+        }
+    }
 }
 
 /// The top-most project nodes that are backed by files.
@@ -744,12 +814,14 @@ fn exec(code: &str, project_args: &ProjectArgs, studio: &StudioArgs) -> Result<b
         );
         return Ok(result.ok);
     }
-    if let Some((first, rest)) = notes.split_first() {
-        eprintln!("note: {first}");
-        for line in rest {
-            eprintln!("{line}");
+    let print_notes = || {
+        if let Some((first, rest)) = notes.split_first() {
+            println!("note: {first}");
+            for line in rest {
+                println!("{line}");
+            }
         }
-    }
+    };
 
     for line in &result.output {
         match line.kind.as_str() {
@@ -762,8 +834,9 @@ fn exec(code: &str, project_args: &ProjectArgs, studio: &StudioArgs) -> Result<b
         println!("-> {value}");
     }
     if result.truncated {
-        eprintln!("note: output was cut off; print less or write results to a file");
+        println!("note: output was cut off; print less or write results to a file");
     }
+    print_notes();
     if !result.ok {
         eprintln!(
             "error: {}",
@@ -777,10 +850,14 @@ fn status(project_args: &ProjectArgs, studio: &StudioArgs) -> Result<bool> {
     let loaded = load(project_args).ok();
     let project = loaded.as_ref().map(|loaded| &loaded.project);
     let started = Instant::now();
+    let mut payload = Map::new();
+    if let Some(loaded) = &loaded {
+        payload.insert("mappedRoots".into(), json!(mapped_roots(&loaded.root)));
+    }
     let Outcome { session, result } = bridge::run(
         &bridge_options(studio, project),
         "ping",
-        Map::new(),
+        payload,
         &mut |_| Ok(()),
         &mut |_, _| json!({ "ok": true }),
     )?;
@@ -824,6 +901,8 @@ fn status(project_args: &ProjectArgs, studio: &StudioArgs) -> Result<bool> {
                 "project": project_json,
                 "studioHoldsThisProject": holds_this_project,
                 "drift": drift,
+                "unmappedScripts": result.unmapped_scripts,
+                "unmappedScriptCount": result.unmapped_script_count,
             }))?
         );
         return Ok(true);
@@ -881,6 +960,7 @@ fn status(project_args: &ProjectArgs, studio: &StudioArgs) -> Result<bool> {
             }
         }
     }
+    print_unmapped(&result.unmapped_scripts, result.unmapped_script_count);
     Ok(true)
 }
 

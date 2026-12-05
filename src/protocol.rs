@@ -139,11 +139,22 @@ pub struct SyncSource {
 
 impl SessionInfo {
     pub fn describe(&self) -> String {
-        let name = if self.place_name.is_empty() {
-            "<unnamed place>"
-        } else {
-            &self.place_name
-        };
+        if self.place_name.is_empty() {
+            // The name isn't known yet (or the place has none): show the id only.
+            return if self.place_id == 0 {
+                format!(
+                    "an unpublished place (session {})",
+                    short_id(&self.session_id)
+                )
+            } else {
+                format!(
+                    "placeId {} (session {})",
+                    self.place_id,
+                    short_id(&self.session_id)
+                )
+            };
+        }
+        let name = &self.place_name;
         if self.place_id == 0 {
             format!(
                 "\"{name}\" (unpublished place, session {})",
@@ -215,6 +226,10 @@ pub struct PullResult {
     pub changes: Vec<Change>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub warnings: Vec<String>,
+    /// Properties from the project that Studio doesn't let plugins set
+    /// ("Lighting.Technology"), reported once instead of as warnings.
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub inaccessible: Vec<String>,
     pub dry_run: bool,
 }
 
@@ -232,6 +247,10 @@ pub struct Change {
 pub struct PushResult {
     pub ok: bool,
     pub error: Option<String>,
+    /// Scripts outside every mapped folder (asked for on dry runs).
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub unmapped_scripts: Vec<String>,
+    pub unmapped_script_count: u64,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub targets: Vec<PushedTarget>,
     #[serde(default, deserialize_with = "lenient_vec")]
@@ -256,6 +275,9 @@ pub struct PingResult {
     pub ok: bool,
     pub error: Option<String>,
     pub studio_version: Option<String>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub unmapped_scripts: Vec<String>,
+    pub unmapped_script_count: u64,
 }
 
 /// Result of `exec`, as reported by the plugin.
@@ -284,7 +306,7 @@ pub struct OutputLine {
 }
 
 /// 32-bit FNV-1a plus length, used to fingerprint model blobs (not security
-/// sensitive). The plugin computes the same value in Luau.
+/// sensitive). The plugin only compares these, it never computes them.
 pub fn fingerprint(bytes: &[u8]) -> String {
     let mut hash: u32 = 0x811c9dc5;
     for byte in bytes {
@@ -297,6 +319,24 @@ pub fn fingerprint(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describes_places_without_guessing_names() {
+        let mut session = SessionInfo {
+            session_id: "abcdef123456".into(),
+            place_id: 97072236148332,
+            ..SessionInfo::default()
+        };
+        assert_eq!(session.describe(), "placeId 97072236148332 (session abcdef12)");
+        session.place_name = "CW - Stratiz".into();
+        assert_eq!(
+            session.describe(),
+            "\"CW - Stratiz\" (placeId 97072236148332, session abcdef12)"
+        );
+        session.place_id = 0;
+        session.place_name.clear();
+        assert_eq!(session.describe(), "an unpublished place (session abcdef12)");
+    }
 
     #[test]
     fn fingerprint_matches_reference() {
