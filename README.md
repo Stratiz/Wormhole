@@ -17,7 +17,7 @@ Rojo keeps a server running and syncs continuously. In practice that means serve
 Wormhole has no server to keep alive:
 
 - **Nothing runs in the background.** Each command starts, does one job and exits. A crashed or stale server can't happen.
-- **One fixed port.** The plugin always polls `127.0.0.1:34880`. Each command answers from the directory it was run in, so switching branches or worktrees needs no reconnecting: run the command from the new directory.
+- **One fixed port.** The plugin always polls `localhost:34880`. Each command answers from the directory it was run in, so switching branches or worktrees needs no reconnecting: run the command from the new directory.
 - **No UI.** The plugin has no toolbar or widgets. Everything is a CLI command with readable output, a `--json` mode and a non-zero exit code on failure, which is what agents need.
 - **Explicit direction.** `pull` makes Studio match the files and `push` makes the files match Studio. Nothing syncs behind your back.
 

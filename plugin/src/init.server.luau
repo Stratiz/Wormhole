@@ -2,7 +2,7 @@
 	Wormhole Studio plugin.
 
 	There is no UI. While Studio is in Edit mode the plugin quietly polls
-	http://127.0.0.1:<port>/wormhole/poll. Nothing listens there until you run a
+	http://localhost:<port>/wormhole/poll. Nothing listens there until you run a
 	`wormhole` command; the command answers the next poll with work to do
 	(pull files into Studio, export instances, ...), the plugin does it, reports
 	back and the command exits. A failed poll is cheap and silent.
@@ -24,7 +24,9 @@ end
 local IDLE_DELAY = 1
 local RETRY_DELAY = 0.25
 
-local baseUrl = `http://127.0.0.1:{Config.port}/wormhole/`
+-- A host name, not 127.0.0.1: Studio's HttpService refuses raw IP addresses with
+-- "Request to private/reserved IP addresses is not allowed".
+local baseUrl = `http://localhost:{Config.port}/wormhole/`
 local sessionId = Services.HttpService:GenerateGUID(false)
 local running = true
 local reportedError = false
