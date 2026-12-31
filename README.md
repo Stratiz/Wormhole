@@ -194,7 +194,7 @@ If more than one Studio window is open, a command refuses to guess and lists the
 | `--place <id or name>` | | Which Studio window to use |
 | `--json` | | Machine-readable output |
 | `--port` / `WORMHOLE_PORT` | 34880 | Must match the plugin |
-| `--bind` / `WORMHOLE_BIND` | 127.0.0.1 | Use `0.0.0.0` if Studio reaches the CLI over a virtual network (e.g. WSL2 without mirrored networking) |
+| `--bind` / `WORMHOLE_BIND` | 127.0.0.1 | Use `0.0.0.0` if Studio reaches the CLI over a virtual network (e.g. WSL2 without mirrored networking). See [Security](#security) first |
 
 ## Project file support
 
@@ -244,6 +244,15 @@ Places are named after their published name, looked up once per Studio session. 
 - **"port 34880 is used by another program"**: something else holds the port. Free it, or change `DEFAULT_PORT` in `src/protocol.rs` and rebuild (the plugin is built with the same port).
 - **"the Studio plugin speaks protocol ..."**: the plugin and CLI versions don't match. The CLI installs the matching plugin; restart Studio.
 - **WSL**: the CLI finds the Windows plugins folder automatically. If Studio can't reach the CLI, enable WSL mirrored networking or run with `--bind 0.0.0.0`.
+
+## Security
+
+Wormhole trusts whatever is on the other end of its port, so know what that covers:
+
+- **Other programs on your computer.** While a place is open in Edit mode, the plugin polls `localhost:34880` and does what the answer says, which includes replacing instances and running code. Any program that listens on that port can answer. Web pages can't use the CLI to reach your project: it rejects requests sent by a browser.
+- **Other computers.** The CLI listens on `127.0.0.1` by default, which only your own computer can reach. With `--bind 0.0.0.0`, anyone on your network can connect while a command runs and pose as Studio: they could read what a pull sends or supply what a push writes. There is no password, so use it only on a network you trust, and prefer WSL mirrored networking.
+
+If you don't want the plugin polling, disable it in Studio under *Plugins → Manage Plugins*.
 
 ## Development
 

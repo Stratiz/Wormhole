@@ -324,17 +324,14 @@ mod tests {
     fn describes_places_without_guessing_names() {
         let mut session = SessionInfo {
             session_id: "abcdef123456".into(),
-            place_id: 97072236148332,
+            place_id: 1234567890,
             ..SessionInfo::default()
         };
+        assert_eq!(session.describe(), "placeId 1234567890 (session abcdef12)");
+        session.place_name = "My Game".into();
         assert_eq!(
             session.describe(),
-            "placeId 97072236148332 (session abcdef12)"
-        );
-        session.place_name = "CW - Stratiz".into();
-        assert_eq!(
-            session.describe(),
-            "\"CW - Stratiz\" (placeId 97072236148332, session abcdef12)"
+            "\"My Game\" (placeId 1234567890, session abcdef12)"
         );
         session.place_id = 0;
         session.place_name.clear();
