@@ -52,7 +52,28 @@ Scripts travel as plain source. Everything else (Parts, Models, GUIs, ...) trave
 
 ## Install
 
-You need [Lune](https://lune-org.github.io/docs) (already in most Roblox toolchains via aftman/rokit) and [Rust](https://rustup.rs).
+With [aftman](https://github.com/LPGhatguy/aftman) or [rokit](https://github.com/rojo-rbx/rokit), add Wormhole to `aftman.toml` or `rokit.toml` in your game repo:
+
+```toml
+[tools]
+wormhole = "stratiz/wormhole@0.1.0"
+```
+
+Then install the CLI (`aftman install` or `rokit install`), and the Studio plugin that comes with it:
+
+```sh
+wormhole plugin install
+```
+
+Restart Studio afterwards. The first time the plugin polls, Studio may ask whether Wormhole can connect to localhost: allow it. The plugin goes in Studio's plugins folder (`%LOCALAPPDATA%\Roblox\Plugins` on Windows, `~/Documents/Roblox/Plugins` on macOS).
+
+You can also download the CLI for Windows, macOS or Linux from [Releases](https://github.com/Stratiz/wormhole/releases) and put it on your PATH.
+
+**After updating**, run `wormhole plugin install` again and restart Studio: the plugin version must match the CLI.
+
+### From source
+
+You need [Rust](https://rustup.rs) and [Lune](https://lune-org.github.io/docs).
 
 ```sh
 git clone https://github.com/stratiz/wormhole
@@ -60,22 +81,11 @@ cd wormhole
 lune run install
 ```
 
-That builds and installs the `wormhole` CLI (`cargo install --path .`) and puts the plugin in Studio's plugins folder (`%LOCALAPPDATA%\Roblox\Plugins` on Windows, `~/Documents/Roblox/Plugins` on macOS). Restart Studio afterwards. The first time the plugin polls, Studio may ask whether Wormhole can connect to localhost: allow it.
-
-Without Lune: `cargo install --path .` then `wormhole plugin install`.
-
-Once release binaries are published (push a `v*` tag; see `.github/workflows/release.yml`), game repos can pin the CLI with aftman or rokit instead:
-
-```toml
-[tools]
-wormhole = "stratiz/wormhole@0.1.0"
-```
-
-then run `wormhole plugin install` once. Run `lune run install` (or `wormhole plugin install`) again after updating; the plugin version must match the CLI.
+That builds and installs both the CLI and the plugin. Without Lune: `cargo install --path . --locked`, then `wormhole plugin install`.
 
 ## Adding Wormhole to a project
 
-Install Wormhole once per machine (above). Then, in each game repo:
+[Install Wormhole](#install) first. Then, in each game repo:
 
 1. **Check the project file.** Wormhole reads the repo's `default.project.json`. An existing Rojo project works as is, as long as its tree starts with `"$className": "DataModel"`; Rojo-only fields like `servePort` are ignored. If the repo has no project file yet, a minimal one looks like this:
 
@@ -111,9 +121,7 @@ Install Wormhole once per machine (above). Then, in each game repo:
 
 5. **Optional: pin the place.** Add `"servePlaceIds": [1234567890]` (the published place's id) to the project file, and commands will only talk to that place even when several Studio windows are open. Unpublished places have no id, so leave this out if you work in local files.
 
-6. **Optional: pin the version.** Once release binaries exist, add `wormhole = "stratiz/wormhole@<version>"` to the repo's `aftman.toml` or `rokit.toml`.
-
-That's all. Wormhole adds no config files, and branches and worktrees need no setup.
+That's all. Wormhole needs no config of its own, and branches and worktrees need no setup.
 
 **Coming from Rojo:** stop running `rojo serve` and disconnect the Rojo plugin; it can stay installed, and Rojo stays useful for `rojo build`. For luau-lsp, `wormhole sourcemap -o sourcemap.json` writes the same sourcemap format. It has no watch mode, so rerun it after adding or moving files, or keep using `rojo sourcemap --watch`.
 
@@ -262,6 +270,8 @@ cargo build && lune run tests/e2e/run.luau -- target/debug/wormhole
 ```
 
 The end-to-end test runs the real plugin code (taken from the built plugin model) inside a fake Studio made with Lune's Roblox library, against the real CLI, and checks pulls, pushes, round trips, errors, queueing and multiple Studio sessions. See [CLAUDE.md](CLAUDE.md) for the code layout.
+
+To release, set `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows, merge that to `main`, then push a matching tag (`git tag v0.2.0 && git push origin v0.2.0`). `.github/workflows/release.yml` builds the downloads and creates the GitHub release itself, so don't create one by hand.
 
 ## License
 

@@ -1,0 +1,4 @@
+# LF everywhere: the plugin's scripts and AGENTS.md are packed into the binary, so
+# a Windows checkout with CRLF would build a different plugin.
+* text=auto eol=lf
+*.rbxm binary

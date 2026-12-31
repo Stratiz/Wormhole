@@ -21,7 +21,7 @@ Wormhole syncs a Rojo-style project (`default.project.json`) with the place open
 
 When asked to set Wormhole up in a repo:
 
-1. Check `wormhole --version` works. If it doesn't, installing it is a job for the user: they run `lune run install` from a Wormhole checkout, which also installs the Studio plugin, then restart Studio. Point them to Wormhole's README.
+1. Check `wormhole --version` works. If it doesn't, installing it is a job for the user: they add it with aftman or rokit, run `wormhole plugin install` for the Studio plugin, then restart Studio. Point them to the Install section of Wormhole's README (https://github.com/Stratiz/wormhole#install).
 2. Check the repo has a `default.project.json` whose tree starts with `"$className": "DataModel"`. Rojo projects work unchanged; Rojo-only fields such as `servePort` are ignored. Run `wormhole map` and confirm the mappings match the source folders. If there is no project file, propose one to the user rather than inventing a layout.
 3. Add the snippet below to the repo's agent instructions: `CLAUDE.md` for Claude Code, `AGENTS.md` for other agents. Create the file if it doesn't exist.
 4. With the place open in Studio, run `wormhole status`, then the checks in [Check before you overwrite](#check-before-you-overwrite). Report any differences between Studio and the repo, and let the user decide which side wins before the first `pull` or `push`.
